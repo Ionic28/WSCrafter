@@ -57,6 +57,8 @@ namespace WSCrafter
         private bool automationActive;
         private AutomationPhase automationPhase = AutomationPhase.Idle;
         private DateTime nextAutomationActionAt = DateTime.MinValue;
+        private CurrencyKind? activeCurrencyPhaseKind;
+        private bool activeCurrencyHeld;
         private CurrencyKind pendingCurrencyKind;
         private Vector2 pendingCurrencyCenter;
         private Vector2 pendingWaystoneCenter;
@@ -369,7 +371,11 @@ namespace WSCrafter
             var coopInventoryPanel = this.ResolvePath(rightPanel, new[] { 3, 0, 0, 1 });
             if (coopInventoryPanel != IntPtr.Zero && this.IsElementVisible(coopInventoryPanel))
             {
-                return this.ResolvePath(coopInventoryPanel, new[] { 0, 2 });
+                var grid = this.ResolvePath(coopInventoryPanel, new[] { 0, 2 });
+                if (grid != IntPtr.Zero)
+                {
+                    return grid;
+                }
             }
 
             return IntPtr.Zero;
@@ -447,6 +453,8 @@ namespace WSCrafter
             this.automationActive = true;
             this.automationPhase = AutomationPhase.PrepareStep;
             this.automationActionsSent = 0;
+            this.activeCurrencyPhaseKind = null;
+            this.activeCurrencyHeld = false;
             this.vaalAttemptedSlotIndexes.Clear();
             this.forceCurrencyRescan = true;
             this.nextAutomationActionAt = DateTime.Now.AddSeconds(this.Settings.AutomationStartDelaySeconds);
@@ -457,8 +465,11 @@ namespace WSCrafter
 
         private void StopAutomation(string reason)
         {
+            NativeMouse.SetShiftState(false);
             this.automationActive = false;
             this.automationPhase = AutomationPhase.Idle;
+            this.activeCurrencyPhaseKind = null;
+            this.activeCurrencyHeld = false;
             this.nextAutomationActionAt = DateTime.MinValue;
             this.automationStatus = reason;
         }
@@ -484,6 +495,8 @@ namespace WSCrafter
 
             if (!this.CanRunAutomation(out var blockedReason))
             {
+                NativeMouse.SetShiftState(false);
+                this.activeCurrencyHeld = false;
                 this.automationStatus = blockedReason;
                 this.nextAutomationActionAt = now.AddMilliseconds(500);
                 return;
@@ -498,14 +511,25 @@ namespace WSCrafter
                         return;
                     }
 
-                    this.automationPhase = AutomationPhase.RightClickCurrency;
+                    if (!this.activeCurrencyHeld)
+                    {
+                        this.automationPhase = AutomationPhase.RightClickCurrency;
+                    }
+                    else
+                    {
+                        NativeMouse.SetShiftState(true);
+                        this.automationPhase = AutomationPhase.LeftClickWaystone;
+                    }
+
                     this.nextAutomationActionAt = now;
                     break;
 
                 case AutomationPhase.RightClickCurrency:
                     NativeMouse.RightClick(this.pendingCurrencyCenter);
-                    this.automationStatus = $"Selected {this.pendingCurrencyKind}.";
+                    this.automationStatus = $"Selected {this.pendingCurrencyKind}. Pressing Shift...";
                     this.forceCurrencyRescan = true;
+                    NativeMouse.SetShiftState(true);
+                    this.activeCurrencyHeld = true;
                     this.automationPhase = AutomationPhase.LeftClickWaystone;
                     this.nextAutomationActionAt = now.AddMilliseconds(this.Settings.AutomationClickDelayMs);
                     break;
@@ -513,7 +537,7 @@ namespace WSCrafter
                 case AutomationPhase.LeftClickWaystone:
                     NativeMouse.LeftClick(this.pendingWaystoneCenter);
                     this.automationActionsSent++;
-                    this.automationStatus = $"Applied {this.pendingCurrencyKind}. Waiting for item update...";
+                    this.automationStatus = $"Applied {this.pendingCurrencyKind} (Shift held). Waiting for item update...";
                     this.automationPhase = AutomationPhase.WaitForItemUpdate;
                     this.pendingItemUpdateDeadline = now.AddMilliseconds(this.Settings.AutomationItemUpdateTimeoutMs);
                     this.nextAutomationActionAt = now.AddMilliseconds(this.Settings.AutomationStepDelayMs);
@@ -624,27 +648,55 @@ namespace WSCrafter
 
         private bool TryPrepareNextCraftAction(out string reason)
         {
-            var target = this.latestCraftingSlots
-                .Where(slot => slot.NeededCurrency.HasValue)
-                .OrderBy(slot => slot.Slot.Column)
-                .ThenBy(slot => slot.Slot.Row)
-                .FirstOrDefault();
+            // Phase-based selection: process all Alchemy targets first, then all Exalted targets, then all Vaal targets.
+            CraftingSlot? target = null;
+            CurrencyKind activeKind = CurrencyKind.Alchemy;
+
+            var phases = new[] { CurrencyKind.Alchemy, CurrencyKind.Exalted, CurrencyKind.Vaal };
+            foreach (var phaseKind in phases)
+            {
+                var candidate = this.latestCraftingSlots
+                    .Where(slot => slot.NeededCurrency == phaseKind)
+                    .OrderBy(slot => slot.Slot.Column)
+                    .ThenBy(slot => slot.Slot.Row)
+                    .FirstOrDefault();
+
+                if (candidate != null)
+                {
+                    target = candidate;
+                    activeKind = phaseKind;
+                    break;
+                }
+            }
 
             if (target == null)
             {
+                NativeMouse.SetShiftState(false);
+                this.activeCurrencyHeld = false;
                 reason = $"Complete. Sent {this.automationActionsSent} craft action(s).";
                 return false;
+            }
+
+            if (this.activeCurrencyPhaseKind != activeKind)
+            {
+                NativeMouse.SetShiftState(false);
+                this.activeCurrencyHeld = false;
+                this.activeCurrencyPhaseKind = activeKind;
             }
 
             var currencyKind = target.NeededCurrency!.Value;
             if (!this.latestCurrencies.TryGetValue(currencyKind, out var currencySlot))
             {
+                NativeMouse.SetShiftState(false);
+                this.activeCurrencyHeld = false;
                 reason = $"Stopped: {currencyKind} is not visible.";
                 return false;
             }
 
             if (target.State == CraftingState.MissingCurrency)
             {
+                NativeMouse.SetShiftState(false);
+                this.activeCurrencyHeld = false;
                 reason = $"Stopped: {target.NextStep}.";
                 return false;
             }
@@ -1921,6 +1973,10 @@ namespace WSCrafter
             private const int MouseeventfLeftup = 0x0004;
             private const int MouseeventfRightdown = 0x0008;
             private const int MouseeventfRightup = 0x0010;
+            private const byte VkShift = 0x10;
+            private const uint KeyeventfKeyup = 0x0002;
+
+            private static bool isShiftHeld;
 
             public static void LeftClick(Vector2 position)
             {
@@ -1930,6 +1986,22 @@ namespace WSCrafter
             public static void RightClick(Vector2 position)
             {
                 Click(position, MouseeventfRightdown, MouseeventfRightup);
+            }
+
+            public static void SetShiftState(bool down)
+            {
+                if (down && !isShiftHeld)
+                {
+                    keybd_event(VkShift, 0, 0, UIntPtr.Zero);
+                    isShiftHeld = true;
+                    Thread.Sleep(20);
+                }
+                else if (!down && isShiftHeld)
+                {
+                    keybd_event(VkShift, 0, KeyeventfKeyup, UIntPtr.Zero);
+                    isShiftHeld = false;
+                    Thread.Sleep(20);
+                }
             }
 
             public static bool IsKeyDown(int virtualKey)
@@ -1965,6 +2037,9 @@ namespace WSCrafter
 
             [DllImport("user32.dll")]
             private static extern void mouse_event(int dwFlags, int dx, int dy, int cButtons, int dwExtraInfo);
+
+            [DllImport("user32.dll")]
+            private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
         }
     }
 }
