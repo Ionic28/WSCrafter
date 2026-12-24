@@ -29,7 +29,7 @@ namespace WSCrafter
         private const int InventorySlots = InventoryColumns * InventoryRows;
         private const int DefaultScanStartOffset = 0x20;
         private const int DefaultScanEndOffset = 0x600;
-        private const int KnownItemPointerOffset = 0x4F8;
+        private const int KnownItemPointerOffset = 0x4E0;
         private const long IdleScanIntervalMs = 250;
         private const long AutomationScanIntervalMs = 100;
         private const long CurrencyScanIntervalMs = 3000;
@@ -523,7 +523,7 @@ namespace WSCrafter
             var inventoryPanel = this.ResolvePath(rightPanel, new[] { 5 });
             if (inventoryPanel != IntPtr.Zero && this.IsElementVisible(inventoryPanel))
             {
-                var grid = this.ResolvePath(inventoryPanel, new[] { 36 });
+                var grid = this.ResolvePath(inventoryPanel, new[] { 39 });
                 if (grid != IntPtr.Zero)
                 {
                     return grid;
@@ -1596,7 +1596,7 @@ namespace WSCrafter
                     yield return null;
                 }
 
-                // StashValue's slot layout: ordinary UI nodes have no item at +0x4F8.
+                // Verified against live currency and inventory slots: item entity at +0x4E0.
                 // Do not run the inventory's broad offset fallback on those nodes.
                 if (!this.TryReadMemory<IntPtr>(el + KnownItemPointerOffset, out var itemAddr) ||
                     !IsReasonablePointer(itemAddr) || !this.IsValidItemEntity(itemAddr))
