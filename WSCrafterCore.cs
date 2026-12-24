@@ -88,6 +88,9 @@ namespace WSCrafter
         private IntPtr cachedInventoryGridRoot = IntPtr.Zero;
         private long nextInventoryScanTick;
         private DateTime inventoryScanStartedAt;
+        private int currencyElementsVisited;
+        private int currencyPointersValidated;
+        private int currencyRectFailures;
 
         private string SettingPathname => Path.Join(this.DllDirectory, "config", "settings.txt");
 
@@ -291,13 +294,15 @@ namespace WSCrafter
             this.latestLeftPanelVisible = gameUi.LeftPanel.Address != IntPtr.Zero && this.IsElementVisible(gameUi.LeftPanel.Address);
             this.latestRightPanelVisible = gameUi.RightPanel.Address != IntPtr.Zero && this.IsElementVisible(gameUi.RightPanel.Address);
 
+            // Currency tabs do not depend on the character inventory's child-index path.
+            this.UpdateCurrencyTargets(gameUi);
+
             if (this.latestRightPanelVisible)
             {
                 var inventoryRoot = this.ResolveInventoryGridRoot(gameUi.RightPanel.Address);
                 this.latestInventoryGridRoot = inventoryRoot;
                 if (inventoryRoot != IntPtr.Zero)
                 {
-                    this.UpdateCurrencyTargets(gameUi);
                     this.UpdateInventoryTargets(inventoryRoot);
 
                     foreach (var slot in this.cachedInventorySlots)
@@ -318,9 +323,11 @@ namespace WSCrafter
                 }
             }
 
-            // LeftPanel/RightPanel can remain visible when their inventory contents are closed.
-            // Do not traverse either UI tree until the inventory grid is actually available.
-            this.ResetScanState();
+            this.inventoryScan?.Dispose();
+            this.inventoryScan = null;
+            this.cachedInventoryGridRoot = IntPtr.Zero;
+            this.cachedInventorySlots.Clear();
+            this.latestStatus = "Inventory grid unavailable. Currency scanning continues independently.";
         }
 
         private void ResetScanState()
@@ -409,6 +416,9 @@ namespace WSCrafter
                 this.scanningRightSlots.Clear();
                 this.cachedCurrencies.Clear();
                 this.cachedCurrencyCandidates.Clear();
+                this.currencyElementsVisited = 0;
+                this.currencyPointersValidated = 0;
+                this.currencyRectFailures = 0;
                 this.cachedCurrencyLeftPanelAddress = this.latestLeftPanelAddress;
                 this.cachedCurrencyRightPanelAddress = this.latestRightPanelAddress;
                 this.cachedCurrencyLeftVisible = this.latestLeftPanelVisible;
@@ -434,9 +444,9 @@ namespace WSCrafter
                 {
                     this.currencyScan.Dispose();
                     this.currencyScan = null;
-                    this.CompleteCurrencyScan();
                     this.nextCurrencyScanTick = Environment.TickCount64 + CurrencyScanIntervalMs;
                 }
+                this.PublishCurrencyScan();
             }
 
             foreach (var pair in this.cachedCurrencies)
@@ -482,8 +492,12 @@ namespace WSCrafter
             }
         }
 
-        private void CompleteCurrencyScan()
+        private void PublishCurrencyScan()
         {
+            this.latestCurrencies.Clear();
+            this.latestCurrencyCandidates.Clear();
+            this.cachedCurrencies.Clear();
+            this.cachedCurrencyCandidates.Clear();
             var left = this.scanningLeftSlots.GroupBy(x => x.ItemPointer).Select(x => x.OrderByDescending(slot => slot.Size.X * slot.Size.Y).First()).ToList();
             var right = this.scanningRightSlots.GroupBy(x => x.ItemPointer).Select(x => x.OrderByDescending(slot => slot.Size.X * slot.Size.Y).First()).ToList();
             this.latestLeftPanelItemsScanned = left.Count;
@@ -910,6 +924,8 @@ namespace WSCrafter
             ImGui.Text($"RightPanel: 0x{this.latestRightPanelAddress.ToInt64():X} | Visible: {this.latestRightPanelVisible} | Items scanned: {this.latestRightPanelItemsScanned}");
             ImGui.Text($"InventoryGridRoot: 0x{this.latestInventoryGridRoot.ToInt64():X}");
             ImGui.Text($"Planner status: {this.latestStatus}");
+            ImGui.Text($"Currency scan: {(this.currencyScan != null ? "in progress" : "complete")} | UI elements visited: {this.currencyElementsVisited}");
+            ImGui.Text($"Valid item pointers: {this.currencyPointersValidated} | Rectangle failures: {this.currencyRectFailures}");
 
             ImGui.SeparatorText("Target Currency Detection");
             this.DrawDebugCurrencyTarget(CurrencyKind.Alchemy, "Orb of Alchemy");
@@ -1554,6 +1570,7 @@ namespace WSCrafter
                 {
                     continue;
                 }
+                this.currencyElementsVisited++;
 
                 UiElementBaseOffset off;
                 try
@@ -1579,21 +1596,14 @@ namespace WSCrafter
                     yield return null;
                 }
 
-                var itemAddr = IntPtr.Zero;
-                foreach (var candidate in this.ProbeItemAddress(el))
-                {
-                    if (candidate != IntPtr.Zero)
-                    {
-                        itemAddr = candidate;
-                        break;
-                    }
-
-                    yield return null;
-                }
-                if (itemAddr == IntPtr.Zero)
+                // StashValue's slot layout: ordinary UI nodes have no item at +0x4F8.
+                // Do not run the inventory's broad offset fallback on those nodes.
+                if (!this.TryReadMemory<IntPtr>(el + KnownItemPointerOffset, out var itemAddr) ||
+                    !IsReasonablePointer(itemAddr) || !this.IsValidItemEntity(itemAddr))
                 {
                     continue;
                 }
+                this.currencyPointersValidated++;
 
                 var item = ReadFreshItem(itemAddr);
                 if (item == null || string.IsNullOrEmpty(item.Path) || !item.Path.StartsWith("Metadata/Items", StringComparison.OrdinalIgnoreCase))
@@ -1603,16 +1613,8 @@ namespace WSCrafter
 
                 if (!PluginUiElementReflection.TryGetAbsoluteRect(el, out var pos, out var size))
                 {
+                    this.currencyRectFailures++;
                     continue;
-                }
-
-                if (parent != IntPtr.Zero &&
-                    PluginUiElementReflection.TryGetAbsoluteRect(parent, out var parentPos, out var parentSize) &&
-                    parentSize.X >= 20f && parentSize.Y >= 20f &&
-                    parentSize.X <= 256f && parentSize.Y <= 256f)
-                {
-                    pos = parentPos;
-                    size = parentSize;
                 }
 
                 yield return new SlotInfo(el, itemAddr, pos, size, item, -1);
@@ -1961,7 +1963,8 @@ namespace WSCrafter
             kind = CurrencyKind.Alchemy;
             var path = item.Path ?? string.Empty;
             TryGetItemName(item, out var name);
-            var combined = $"{name} {path}";
+            var internalName = item.TryGetComponent<Base>(out var itemBase) ? itemBase.InternalName : string.Empty;
+            var combined = $"{name} {path} {internalName}";
 
             if (combined.Contains("Orb of Alchemy", StringComparison.OrdinalIgnoreCase) ||
                 combined.Contains("AlchemyOrb", StringComparison.OrdinalIgnoreCase) ||
