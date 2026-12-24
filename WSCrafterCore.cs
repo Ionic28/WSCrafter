@@ -34,9 +34,6 @@ namespace WSCrafter
         private const long CurrencyScanIntervalMs = 3000;
 
         private object? handleObj;
-        private MethodInfo? readStdWStringMethod;
-        private readonly Dictionary<Type, MethodInfo> readMemoryMethods = new();
-        private readonly Dictionary<Type, MethodInfo> tryReadMemoryMethods = new();
         private readonly Dictionary<Type, MethodInfo> readStdVectorMethods = new();
         private readonly Dictionary<IntPtr, int> itemPointerOffsetByElement = new();
         private readonly Dictionary<CurrencyKind, SlotInfo> cachedCurrencies = new();
@@ -104,9 +101,6 @@ namespace WSCrafter
         public override void OnDisable()
         {
             this.handleObj = null;
-            this.readStdWStringMethod = null;
-            this.readMemoryMethods.Clear();
-            this.tryReadMemoryMethods.Clear();
             this.readStdVectorMethods.Clear();
             this.itemPointerOffsetByElement.Clear();
             this.cachedCurrencies.Clear();
@@ -193,6 +187,10 @@ namespace WSCrafter
         {
             if (!this.Settings.EnableOverlay)
             {
+                if (this.automationActive)
+                {
+                    this.StopAutomation("Stopped: overlay disabled.");
+                }
                 return;
             }
 
@@ -203,11 +201,19 @@ namespace WSCrafter
 
             if (Core.States.GameCurrentState != GameStateTypes.InGameState)
             {
+                if (this.automationActive)
+                {
+                    this.StopAutomation("Stopped: game is no longer in-game.");
+                }
                 return;
             }
 
-            if (this.handleObj == null && !this.InitReflection())
+            if ((this.handleObj is not SafeHandle handle || handle.IsClosed || handle.IsInvalid) && !this.InitReflection())
             {
+                if (this.automationActive)
+                {
+                    this.StopAutomation("Stopped: game process is unavailable.");
+                }
                 return;
             }
 
@@ -1483,25 +1489,9 @@ namespace WSCrafter
 
         private bool IsValidItemEntity(IntPtr address)
         {
-            if (!IsReasonablePointer(address))
-            {
-                return false;
-            }
-
             try
             {
-                if (!this.TryReadMemory<IntPtr>(address + 0x08, out var detailsPtr) || !IsReasonablePointer(detailsPtr))
-                {
-                    return false;
-                }
-
-                if (!this.TryReadMemory<StdWString>(detailsPtr + 0x08, out var nativeContainer))
-                {
-                    return false;
-                }
-
-                var path = this.ReadStdWString(nativeContainer);
-                return path.StartsWith("Metadata/Items", StringComparison.Ordinal);
+                return PluginUiElementReflection.TryValidateItemAddress(address, out _, out _);
             }
             catch
             {
@@ -1515,14 +1505,11 @@ namespace WSCrafter
             {
                 var handleProp = Core.Process.GetType().GetProperty("Handle", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
                 this.handleObj = handleProp?.GetValue(Core.Process);
-                if (this.handleObj == null)
+                if (this.handleObj is not SafeHandle handle || handle.IsClosed || handle.IsInvalid)
                 {
+                    this.handleObj = null;
                     return false;
                 }
-
-                this.readStdWStringMethod = this.handleObj.GetType()
-                    .GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
-                    .First(m => m.Name == "ReadStdWString" && m.GetParameters().Length == 1);
                 return true;
             }
             catch
@@ -1534,53 +1521,13 @@ namespace WSCrafter
         private T ReadMemory<T>(IntPtr address)
             where T : unmanaged
         {
-            if (this.handleObj == null)
-            {
-                return default;
-            }
-
-            if (!this.readMemoryMethods.TryGetValue(typeof(T), out var method))
-            {
-                var genericMethod = this.handleObj.GetType()
-                    .GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
-                    .First(m => m.Name == "ReadMemory" && m.IsGenericMethod && m.GetParameters().Length == 1);
-                method = genericMethod.MakeGenericMethod(typeof(T));
-                this.readMemoryMethods[typeof(T)] = method;
-            }
-
-            return (T)method.Invoke(this.handleObj, new object[] { address })!;
+            return Core.Process.TryRead<T>(address, out var result) ? result : default;
         }
 
         private bool TryReadMemory<T>(IntPtr address, out T result)
             where T : unmanaged
         {
-            result = default;
-            if (this.handleObj == null)
-            {
-                return false;
-            }
-
-            try
-            {
-                if (!this.tryReadMemoryMethods.TryGetValue(typeof(T), out var method))
-                {
-                    var genericMethod = this.handleObj.GetType()
-                        .GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
-                        .First(m => m.Name == "TryReadMemory" && m.IsGenericMethod && m.GetParameters().Length == 2);
-                    method = genericMethod.MakeGenericMethod(typeof(T));
-                    this.tryReadMemoryMethods[typeof(T)] = method;
-                }
-
-                var args = new object[] { address, default(T) };
-                var success = (bool)method.Invoke(this.handleObj, args)!;
-                result = (T)args[1]!;
-                return success;
-            }
-            catch
-            {
-                result = default;
-                return false;
-            }
+            return Core.Process.TryRead(address, out result);
         }
 
         private T[] ReadStdVector<T>(StdVector nativeContainer)
@@ -1601,18 +1548,6 @@ namespace WSCrafter
             }
 
             return (T[])method.Invoke(this.handleObj, new object[] { nativeContainer })!;
-        }
-
-        private string ReadStdWString(StdWString nativeContainer)
-        {
-            try
-            {
-                return this.readStdWStringMethod?.Invoke(this.handleObj, new object[] { nativeContainer }) as string ?? string.Empty;
-            }
-            catch
-            {
-                return string.Empty;
-            }
         }
 
         private IntPtr ResolvePath(IntPtr root, int[] path)
