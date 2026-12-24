@@ -18,3 +18,8 @@ dotnet build .\Plugins\WSCrafter\WSCrafter.csproj -c Release --no-restore
 ```
 
 The project references `GameHelper` and `GameOffsets` from the parent checkout.
+
+Release builds also generate `bin/PluginRelease/WSCrafter.zip` and
+`bin/PluginRelease/plugin.json`. Publish both files as assets on a GitHub release
+whose tag matches the project version (for example, `v0.0.3`). GameHelper's
+GitHub installer reads the manifest and installs the ZIP from the latest release.
