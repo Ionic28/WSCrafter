@@ -2,6 +2,7 @@ namespace WSCrafter
 {
     using System;
     using System.Collections.Generic;
+    using System.Diagnostics;
     using System.IO;
     using System.Linq;
     using System.Numerics;
@@ -76,6 +77,17 @@ namespace WSCrafter
         private int cachedLeftPanelItemsScanned;
         private int cachedRightPanelItemsScanned;
         private bool forceCurrencyRescan = true;
+        private IEnumerator<(SlotInfo? Slot, bool Left)>? currencyScan;
+        private readonly List<SlotInfo> scanningLeftSlots = new();
+        private readonly List<SlotInfo> scanningRightSlots = new();
+        private bool cachedCurrencyLeftVisible;
+        private bool cachedCurrencyRightVisible;
+        private IEnumerator<SlotInfo?>? inventoryScan;
+        private readonly List<SlotInfo> scanningInventorySlots = new();
+        private readonly List<SlotInfo> cachedInventorySlots = new();
+        private IntPtr cachedInventoryGridRoot = IntPtr.Zero;
+        private long nextInventoryScanTick;
+        private DateTime inventoryScanStartedAt;
 
         private string SettingPathname => Path.Join(this.DllDirectory, "config", "settings.txt");
 
@@ -105,6 +117,11 @@ namespace WSCrafter
             this.itemPointerOffsetByElement.Clear();
             this.cachedCurrencies.Clear();
             this.cachedCurrencyCandidates.Clear();
+            this.currencyScan?.Dispose();
+            this.currencyScan = null;
+            this.inventoryScan?.Dispose();
+            this.inventoryScan = null;
+            this.cachedInventorySlots.Clear();
             this.latestCraftingSlots.Clear();
             this.latestCurrencies.Clear();
             this.latestCurrencyCandidates.Clear();
@@ -191,6 +208,7 @@ namespace WSCrafter
                 {
                     this.StopAutomation("Stopped: overlay disabled.");
                 }
+                this.ResetScanState();
                 return;
             }
 
@@ -205,6 +223,7 @@ namespace WSCrafter
                 {
                     this.StopAutomation("Stopped: game is no longer in-game.");
                 }
+                this.ResetScanState();
                 return;
             }
 
@@ -214,6 +233,7 @@ namespace WSCrafter
                 {
                     this.StopAutomation("Stopped: game process is unavailable.");
                 }
+                this.ResetScanState();
                 return;
             }
 
@@ -240,7 +260,7 @@ namespace WSCrafter
                 return false;
             }
 
-            this.nextVisibleTargetsUpdateTick = now + (this.automationActive ? AutomationScanIntervalMs : IdleScanIntervalMs);
+            this.nextVisibleTargetsUpdateTick = now + (this.currencyScan != null || this.inventoryScan != null ? 16 : this.automationActive ? AutomationScanIntervalMs : IdleScanIntervalMs);
             return true;
         }
 
@@ -271,20 +291,16 @@ namespace WSCrafter
             this.latestLeftPanelVisible = gameUi.LeftPanel.Address != IntPtr.Zero && this.IsElementVisible(gameUi.LeftPanel.Address);
             this.latestRightPanelVisible = gameUi.RightPanel.Address != IntPtr.Zero && this.IsElementVisible(gameUi.RightPanel.Address);
 
-            this.UpdateCurrencyTargets(gameUi);
-
             if (this.latestRightPanelVisible)
             {
                 var inventoryRoot = this.ResolveInventoryGridRoot(gameUi.RightPanel.Address);
                 this.latestInventoryGridRoot = inventoryRoot;
                 if (inventoryRoot != IntPtr.Zero)
                 {
-                    var inventorySlots = this.ScanDirectChildItemSlots(inventoryRoot)
-                        .OrderBy(slot => slot.Column)
-                        .ThenBy(slot => slot.Row)
-                        .ToList();
+                    this.UpdateCurrencyTargets(gameUi);
+                    this.UpdateInventoryTargets(inventoryRoot);
 
-                    foreach (var slot in inventorySlots)
+                    foreach (var slot in this.cachedInventorySlots)
                     {
                         if (slot.Index < 0 || slot.Index >= InventorySlots || !this.Settings.SelectedInventorySlots[slot.Index])
                         {
@@ -298,60 +314,184 @@ namespace WSCrafter
                     }
 
                     this.latestStatus = $"Inventory grid found. Selected waystones: {this.latestCraftingSlots.Count}.";
+                    return;
                 }
+            }
+
+            // LeftPanel/RightPanel can remain visible when their inventory contents are closed.
+            // Do not traverse either UI tree until the inventory grid is actually available.
+            this.ResetScanState();
+        }
+
+        private void ResetScanState()
+        {
+            this.currencyScan?.Dispose();
+            this.currencyScan = null;
+            this.inventoryScan?.Dispose();
+            this.inventoryScan = null;
+            this.cachedInventoryGridRoot = IntPtr.Zero;
+            this.cachedInventorySlots.Clear();
+            this.cachedCurrencies.Clear();
+            this.cachedCurrencyCandidates.Clear();
+            this.latestCraftingSlots.Clear();
+            this.latestCurrencies.Clear();
+            this.latestCurrencyCandidates.Clear();
+            this.latestInventoryGridRoot = IntPtr.Zero;
+            this.scanningInventorySlots.Clear();
+            this.scanningLeftSlots.Clear();
+            this.scanningRightSlots.Clear();
+            this.itemPointerOffsetByElement.Clear();
+            this.forceCurrencyRescan = true;
+        }
+
+        private void UpdateInventoryTargets(IntPtr gridRoot)
+        {
+            var now = Environment.TickCount64;
+            if (this.cachedInventoryGridRoot != gridRoot)
+            {
+                this.inventoryScan?.Dispose();
+                this.inventoryScan = null;
+                this.cachedInventorySlots.Clear();
+                this.cachedInventoryGridRoot = gridRoot;
+                this.nextInventoryScanTick = 0;
+            }
+
+            if (this.inventoryScan == null && now >= this.nextInventoryScanTick)
+            {
+                this.scanningInventorySlots.Clear();
+                this.inventoryScan = this.ScanDirectChildItemSlots(gridRoot).GetEnumerator();
+                this.inventoryScanStartedAt = DateTime.UtcNow;
+            }
+
+            if (this.inventoryScan == null)
+            {
+                return;
+            }
+
+            var complete = AdvanceScan(this.inventoryScan, 4, slot =>
+            {
+                if (slot != null)
+                {
+                    this.scanningInventorySlots.Add(slot);
+                }
+            });
+
+            if (!complete)
+            {
+                return;
+            }
+
+            this.inventoryScan.Dispose();
+            this.inventoryScan = null;
+            this.cachedInventorySlots.Clear();
+            this.cachedInventorySlots.AddRange(this.scanningInventorySlots
+                .GroupBy(slot => slot.Index)
+                .Select(group => group.OrderByDescending(slot => slot.Size.X * slot.Size.Y).First())
+                .OrderBy(slot => slot.Column).ThenBy(slot => slot.Row));
+            this.nextInventoryScanTick = Environment.TickCount64 + (this.automationActive ? AutomationScanIntervalMs : IdleScanIntervalMs);
+            if (this.automationPhase == AutomationPhase.WaitForItemUpdate)
+            {
+                this.pendingItemUpdateDeadline += DateTime.UtcNow - this.inventoryScanStartedAt;
             }
         }
 
         private void UpdateCurrencyTargets(ImportantUiElements gameUi)
         {
             var panelsChanged = this.cachedCurrencyLeftPanelAddress != this.latestLeftPanelAddress ||
-                                this.cachedCurrencyRightPanelAddress != this.latestRightPanelAddress;
+                                this.cachedCurrencyRightPanelAddress != this.latestRightPanelAddress ||
+                                this.cachedCurrencyLeftVisible != this.latestLeftPanelVisible ||
+                                this.cachedCurrencyRightVisible != this.latestRightPanelVisible;
             var now = Environment.TickCount64;
-            if (panelsChanged || this.forceCurrencyRescan || now >= this.nextCurrencyScanTick)
+            if (panelsChanged || this.forceCurrencyRescan || (this.currencyScan == null && now >= this.nextCurrencyScanTick))
             {
-                this.RescanCurrencyTargets(gameUi);
+                this.currencyScan?.Dispose();
+                this.scanningLeftSlots.Clear();
+                this.scanningRightSlots.Clear();
+                this.cachedCurrencies.Clear();
+                this.cachedCurrencyCandidates.Clear();
                 this.cachedCurrencyLeftPanelAddress = this.latestLeftPanelAddress;
                 this.cachedCurrencyRightPanelAddress = this.latestRightPanelAddress;
-                this.nextCurrencyScanTick = now + CurrencyScanIntervalMs;
+                this.cachedCurrencyLeftVisible = this.latestLeftPanelVisible;
+                this.cachedCurrencyRightVisible = this.latestRightPanelVisible;
                 this.forceCurrencyRescan = false;
-                return;
+                this.currencyScan = this.ScanCurrencyPanels(gameUi).GetEnumerator();
+            }
+
+            if (this.currencyScan != null)
+            {
+                // The iterator yields between pointer probes, keeping UI traversal off any
+                // one long render frame without using GameHelper objects from another thread.
+                var complete = AdvanceScan(this.currencyScan, 4, entry =>
+                {
+                    var (slot, left) = entry;
+                    if (slot != null)
+                    {
+                        (left ? this.scanningLeftSlots : this.scanningRightSlots).Add(slot);
+                    }
+                });
+
+                if (complete)
+                {
+                    this.currencyScan.Dispose();
+                    this.currencyScan = null;
+                    this.CompleteCurrencyScan();
+                    this.nextCurrencyScanTick = Environment.TickCount64 + CurrencyScanIntervalMs;
+                }
             }
 
             foreach (var pair in this.cachedCurrencies)
             {
                 this.latestCurrencies[pair.Key] = pair.Value;
             }
-
             this.latestCurrencyCandidates.AddRange(this.cachedCurrencyCandidates);
             this.latestLeftPanelItemsScanned = this.cachedLeftPanelItemsScanned;
             this.latestRightPanelItemsScanned = this.cachedRightPanelItemsScanned;
         }
 
-        private void RescanCurrencyTargets(ImportantUiElements gameUi)
+        private static bool AdvanceScan<T>(IEnumerator<T> scan, int budgetMilliseconds, Action<T> collect)
         {
-            this.cachedCurrencies.Clear();
-            this.cachedCurrencyCandidates.Clear();
+            var timer = Stopwatch.StartNew();
+            while (timer.ElapsedMilliseconds < budgetMilliseconds)
+            {
+                if (!scan.MoveNext())
+                {
+                    return true;
+                }
 
+                collect(scan.Current);
+            }
+
+            return false;
+        }
+
+        private IEnumerable<(SlotInfo? Slot, bool Left)> ScanCurrencyPanels(ImportantUiElements gameUi)
+        {
             if (this.latestLeftPanelVisible)
             {
-                var leftSlots = this.ScanItemSlots(gameUi.LeftPanel.Address);
-                this.latestLeftPanelItemsScanned = leftSlots.Count;
-                foreach (var slot in leftSlots)
+                foreach (var slot in this.ScanItemSlots(gameUi.LeftPanel.Address))
                 {
-                    this.TrackCurrency(slot);
+                    yield return (slot, true);
                 }
             }
-
             if (this.latestRightPanelVisible)
             {
-                var rightSlots = this.ScanItemSlots(gameUi.RightPanel.Address);
-                this.latestRightPanelItemsScanned = rightSlots.Count;
-                foreach (var slot in rightSlots)
+                foreach (var slot in this.ScanItemSlots(gameUi.RightPanel.Address))
                 {
-                    this.TrackCurrency(slot);
+                    yield return (slot, false);
                 }
             }
+        }
 
+        private void CompleteCurrencyScan()
+        {
+            var left = this.scanningLeftSlots.GroupBy(x => x.ItemPointer).Select(x => x.OrderByDescending(slot => slot.Size.X * slot.Size.Y).First()).ToList();
+            var right = this.scanningRightSlots.GroupBy(x => x.ItemPointer).Select(x => x.OrderByDescending(slot => slot.Size.X * slot.Size.Y).First()).ToList();
+            this.latestLeftPanelItemsScanned = left.Count;
+            this.latestRightPanelItemsScanned = right.Count;
+            foreach (var slot in left.Concat(right))
+            {
+                this.TrackCurrency(slot);
+            }
             foreach (var pair in this.latestCurrencies)
             {
                 this.cachedCurrencies[pair.Key] = pair.Value;
@@ -360,6 +500,8 @@ namespace WSCrafter
             this.cachedCurrencyCandidates.AddRange(this.latestCurrencyCandidates);
             this.cachedLeftPanelItemsScanned = this.latestLeftPanelItemsScanned;
             this.cachedRightPanelItemsScanned = this.latestRightPanelItemsScanned;
+            this.latestCurrencies.Clear();
+            this.latestCurrencyCandidates.Clear();
         }
 
         private IntPtr ResolveInventoryGridRoot(IntPtr rightPanel)
@@ -508,6 +650,13 @@ namespace WSCrafter
                 return;
             }
 
+            if (this.automationPhase == AutomationPhase.WaitForItemUpdate && this.inventoryScan != null)
+            {
+                this.automationStatus = "Waiting: refreshing inventory.";
+                this.nextAutomationActionAt = now.AddMilliseconds(50);
+                return;
+            }
+
             switch (this.automationPhase)
             {
                 case AutomationPhase.PrepareStep:
@@ -611,6 +760,12 @@ namespace WSCrafter
             if (this.latestInventoryGridRoot == IntPtr.Zero)
             {
                 reason = "Waiting: inventory grid is not visible.";
+                return false;
+            }
+
+            if ((this.currencyScan != null || this.inventoryScan != null) && this.automationPhase == AutomationPhase.PrepareStep)
+            {
+                reason = "Waiting: scanning inventory and currency.";
                 return false;
             }
 
@@ -1298,30 +1453,30 @@ namespace WSCrafter
             drawList.AddText(font, fontSize, labelPos, 0xFFFFFFFFu, label);
         }
 
-        private List<SlotInfo> ScanDirectChildItemSlots(IntPtr gridRoot)
+        private IEnumerable<SlotInfo?> ScanDirectChildItemSlots(IntPtr gridRoot)
         {
-            var results = new List<SlotInfo>();
             if (gridRoot == IntPtr.Zero)
             {
-                return results;
+                yield break;
             }
 
             if (!PluginUiElementReflection.TryGetAbsoluteRect(gridRoot, out var gridPos, out var gridSize) ||
                 gridSize.X <= 0f || gridSize.Y <= 0f)
             {
-                return results;
+                yield break;
             }
 
             var cellSize = new Vector2(gridSize.X / InventoryColumns, gridSize.Y / InventoryRows);
             if (cellSize.X <= 0f || cellSize.Y <= 0f)
             {
-                return results;
+                yield break;
             }
 
             var rootOff = this.ReadMemory<UiElementBaseOffset>(gridRoot);
             var slots = this.ReadStdVector<IntPtr>(rootOff.ChildrensPtr);
             for (var i = 0; i < slots.Length; i++)
             {
+                yield return null;
                 var slotAddr = slots[i];
                 if (slotAddr == IntPtr.Zero || !this.IsElementVisible(slotAddr))
                 {
@@ -1333,7 +1488,17 @@ namespace WSCrafter
                     continue;
                 }
 
-                var itemAddr = this.GetItemAddressFromElement(slotAddr);
+                var itemAddr = IntPtr.Zero;
+                foreach (var candidate in this.ProbeItemAddress(slotAddr))
+                {
+                    if (candidate != IntPtr.Zero)
+                    {
+                        itemAddr = candidate;
+                        break;
+                    }
+
+                    yield return null;
+                }
                 if (itemAddr == IntPtr.Zero)
                 {
                     continue;
@@ -1351,13 +1516,8 @@ namespace WSCrafter
                     continue;
                 }
 
-                results.Add(new SlotInfo(slotAddr, itemAddr, pos, size, item, slotIndex));
+                yield return new SlotInfo(slotAddr, itemAddr, pos, size, item, slotIndex);
             }
-
-            return results
-                .GroupBy(slot => slot.Index)
-                .Select(group => group.OrderByDescending(slot => slot.Size.X * slot.Size.Y).First())
-                .ToList();
         }
 
         private static int TryGetInventorySlotIndexFromPosition(Vector2 pos, Vector2 size, Vector2 gridPos, Vector2 cellSize)
@@ -1375,12 +1535,11 @@ namespace WSCrafter
             return row * InventoryColumns + column;
         }
 
-        private List<SlotInfo> ScanItemSlots(IntPtr panelAddr)
+        private IEnumerable<SlotInfo?> ScanItemSlots(IntPtr panelAddr)
         {
-            var candidates = new List<SlotInfo>();
             if (panelAddr == IntPtr.Zero)
             {
-                return candidates;
+                yield break;
             }
 
             var queue = new Queue<(IntPtr Address, IntPtr Parent)>();
@@ -1389,6 +1548,7 @@ namespace WSCrafter
 
             while (queue.Count > 0 && visited.Count < 5000)
             {
+                yield return null;
                 var (el, parent) = queue.Dequeue();
                 if (el == IntPtr.Zero || !visited.Add(el))
                 {
@@ -1412,10 +1572,24 @@ namespace WSCrafter
 
                 foreach (var child in this.ReadStdVector<IntPtr>(off.ChildrensPtr))
                 {
-                    queue.Enqueue((child, el));
+                    if (queue.Count + visited.Count < 5000)
+                    {
+                        queue.Enqueue((child, el));
+                    }
+                    yield return null;
                 }
 
-                var itemAddr = this.GetItemAddressFromElement(el);
+                var itemAddr = IntPtr.Zero;
+                foreach (var candidate in this.ProbeItemAddress(el))
+                {
+                    if (candidate != IntPtr.Zero)
+                    {
+                        itemAddr = candidate;
+                        break;
+                    }
+
+                    yield return null;
+                }
                 if (itemAddr == IntPtr.Zero)
                 {
                     continue;
@@ -1441,38 +1615,37 @@ namespace WSCrafter
                     size = parentSize;
                 }
 
-                candidates.Add(new SlotInfo(el, itemAddr, pos, size, item, -1));
+                yield return new SlotInfo(el, itemAddr, pos, size, item, -1);
             }
-
-            return candidates
-                .GroupBy(x => x.ItemPointer)
-                .Select(x => x.OrderByDescending(slot => slot.Size.X * slot.Size.Y).First())
-                .ToList();
         }
 
-        private IntPtr GetItemAddressFromElement(IntPtr elementAddr)
+        private IEnumerable<IntPtr> ProbeItemAddress(IntPtr elementAddr)
         {
             if (elementAddr == IntPtr.Zero)
             {
-                return IntPtr.Zero;
+                yield break;
             }
 
             if (this.TryReadMemory<IntPtr>(elementAddr + KnownItemPointerOffset, out var knownOffsetCandidate) &&
                 this.IsValidItemEntity(knownOffsetCandidate))
             {
                 this.itemPointerOffsetByElement[elementAddr] = KnownItemPointerOffset;
-                return knownOffsetCandidate;
+                yield return knownOffsetCandidate;
+                yield break;
             }
+            yield return IntPtr.Zero;
 
             if (this.itemPointerOffsetByElement.TryGetValue(elementAddr, out var cachedOffset))
             {
                 if (this.TryReadMemory<IntPtr>(elementAddr + cachedOffset, out var cachedCandidate) &&
                     this.IsValidItemEntity(cachedCandidate))
                 {
-                    return cachedCandidate;
+                    yield return cachedCandidate;
+                    yield break;
                 }
 
                 this.itemPointerOffsetByElement.Remove(elementAddr);
+                yield return IntPtr.Zero;
             }
 
             for (var offset = DefaultScanStartOffset; offset + 8 <= DefaultScanEndOffset; offset += 8)
@@ -1480,11 +1653,11 @@ namespace WSCrafter
                 if (this.TryReadMemory<IntPtr>(elementAddr + offset, out var candidate) && this.IsValidItemEntity(candidate))
                 {
                     this.itemPointerOffsetByElement[elementAddr] = offset;
-                    return candidate;
+                    yield return candidate;
+                    yield break;
                 }
+                yield return IntPtr.Zero;
             }
-
-            return IntPtr.Zero;
         }
 
         private bool IsValidItemEntity(IntPtr address)
@@ -1534,6 +1707,12 @@ namespace WSCrafter
             where T : unmanaged
         {
             if (this.handleObj == null)
+            {
+                return Array.Empty<T>();
+            }
+
+            var bytes = nativeContainer.Last.ToInt64() - nativeContainer.First.ToInt64();
+            if (bytes <= 0 || bytes > 4096L * Marshal.SizeOf<T>())
             {
                 return Array.Empty<T>();
             }
