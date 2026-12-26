@@ -159,7 +159,11 @@ namespace WSCrafter
             changed |= ImGui.SliderInt("Step delay (ms)", ref this.Settings.AutomationStepDelayMs, 150, 1500);
             changed |= ImGui.SliderInt("Item update timeout (ms)", ref this.Settings.AutomationItemUpdateTimeoutMs, 500, 5000);
             changed |= ImGuiHelper.NonContinuousEnumComboBox("Emergency stop key", ref this.Settings.AutomationAbortKey);
-            if (!this.automationActive)
+            if (!this.automationActive && !this.Settings.EnableOverlay)
+            {
+                ImGui.TextWrapped("Turn on Enable overlay before starting a craft.");
+            }
+            else if (!this.automationActive)
             {
                 if (ImGui.Button("Start crafting selected waystones"))
                 {
@@ -446,7 +450,7 @@ namespace WSCrafter
                 // most three known slots is cheaper than walking both UI trees again.
                 foreach (var (kind, slot) in this.latestCurrencies.ToArray())
                 {
-                    if (!this.IsCurrentSlot(slot))
+                    if (!this.IsCurrentSlot(slot) && !this.RefreshCurrencySlot(kind, slot))
                     {
                         this.latestCurrencies.Remove(kind);
                         this.nextCurrencyScanTick = 0;
@@ -872,13 +876,13 @@ namespace WSCrafter
             if (current != null && this.IsPendingItemUpdateObserved(current))
             {
                 this.latestCraftingSlots[index] = current;
-                this.TraceRun($"Confirmed {this.pendingCurrencyKind} after {now - this.appliedAt} ms ({this.resultChecks} checks, {current.Rarity}, {current.ExplicitMods} mods).");
+                this.TraceRun($"Confirmed {this.pendingCurrencyKind} after {now - this.appliedAt} ms (checks: {this.resultChecks}, {current.Rarity}, {current.ExplicitMods} mods).");
                 return true;
             }
 
             if (now >= this.pendingItemUpdateDeadline)
             {
-                var reason = $"No {this.pendingCurrencyKind} confirmation at {this.pendingWaystoneColumn},{this.pendingWaystoneRow} after {now - this.appliedAt} ms ({this.resultChecks} checks).";
+                var reason = $"No {this.pendingCurrencyKind} confirmation at {this.pendingWaystoneColumn},{this.pendingWaystoneRow} after {now - this.appliedAt} ms (checks: {this.resultChecks}).";
                 if (this.pendingCurrencyKind == CurrencyKind.Vaal)
                 {
                     this.vaalAttemptedSlotIndexes.Add(this.pendingWaystoneSlotIndex);
@@ -1694,14 +1698,14 @@ namespace WSCrafter
                 yield break;
             }
 
-            var queue = new Queue<(IntPtr Address, IntPtr Parent)>();
+            var queue = new Queue<(IntPtr Address, int[] Path)>();
             var visited = new HashSet<IntPtr>();
-            queue.Enqueue((panelAddr, IntPtr.Zero));
+            queue.Enqueue((panelAddr, []));
 
             while (queue.Count > 0 && visited.Count < 5000)
             {
                 yield return null;
-                var (el, parent) = queue.Dequeue();
+                var (el, path) = queue.Dequeue();
                 if (el == IntPtr.Zero || !visited.Add(el))
                 {
                     continue;
@@ -1723,13 +1727,14 @@ namespace WSCrafter
                     continue;
                 }
 
-                foreach (var child in this.ReadStdVector<IntPtr>(off.ChildrensPtr))
+                if (path.Length < 64)
                 {
-                    if (queue.Count + visited.Count < 5000)
+                    var children = this.ReadStdVector<IntPtr>(off.ChildrensPtr);
+                    for (int i = 0; i < children.Length && queue.Count + visited.Count < 5000; i++)
                     {
-                        queue.Enqueue((child, el));
+                        queue.Enqueue((children[i], [.. path, i]));
+                        yield return null;
                     }
-                    yield return null;
                 }
 
                 // Verified against live currency and inventory slots: item entity at +0x4E0.
@@ -1752,7 +1757,11 @@ namespace WSCrafter
                     continue;
                 }
 
-                yield return new SlotInfo(el, itemAddr, pos, size, item, -1);
+                yield return new SlotInfo(el, itemAddr, pos, size, item, -1)
+                {
+                    Panel = panelAddr,
+                    ChildPath = path,
+                };
             }
         }
 
@@ -1797,22 +1806,37 @@ namespace WSCrafter
 
         private bool CheckCurrency()
         {
-            if (!this.latestCurrencies.TryGetValue(this.pendingCurrencyKind, out var slot) ||
-                !PluginUiElementReflection.TryGetAbsoluteRect(slot.UiElement, out var pos, out var size) ||
-                Vector2.DistanceSquared(pos + size * 0.5f, this.pendingCurrencyCenter) > 4 ||
-                !this.TryReadMemory<IntPtr>(slot.UiElement + KnownItemPointerOffset, out var ptr) ||
+            return this.latestCurrencies.TryGetValue(this.pendingCurrencyKind, out var slot) &&
+                   Vector2.DistanceSquared(slot.Center, this.pendingCurrencyCenter) <= 4 &&
+                   this.RefreshCurrencySlot(this.pendingCurrencyKind, slot);
+        }
+
+        private bool RefreshCurrencySlot(CurrencyKind expected, SlotInfo slot)
+        {
+            // Spending an orb can replace both the UI child and its item pointer.
+            // Follow only the recorded child indices from the live panel. Never
+            // click a different kind of orb or a stack that moved on screen.
+            var element = this.ResolvePath(slot.Panel, slot.ChildPath);
+            if (element == IntPtr.Zero ||
+                !PluginUiElementReflection.TryGetAbsoluteRect(element, out var pos, out var size) ||
+                Vector2.DistanceSquared(pos + size * 0.5f, slot.Center) > 4 ||
+                !this.TryReadMemory<IntPtr>(element + KnownItemPointerOffset, out var ptr) ||
                 !IsReasonablePointer(ptr) || !this.IsValidItemEntity(ptr))
             {
                 return false;
             }
 
             var item = ReadFreshItem(ptr);
-            if (item == null || !TryGetCurrencyKind(item, out var kind) || kind != this.pendingCurrencyKind)
+            if (item == null || !TryGetCurrencyKind(item, out var kind) || kind != expected)
             {
                 return false;
             }
 
-            this.latestCurrencies[kind] = slot with { ItemPointer = ptr, Item = item };
+            if (this.automationActive && slot.UiElement != element)
+            {
+                this.TraceRun($"Refreshed {kind} stack at the same position.");
+            }
+            this.latestCurrencies[kind] = slot with { UiElement = element, ItemPointer = ptr, Item = item };
             return true;
         }
 
@@ -2245,6 +2269,9 @@ namespace WSCrafter
 
         private sealed record SlotInfo(IntPtr UiElement, IntPtr ItemPointer, Vector2 Pos, Vector2 Size, Item Item, int Index)
         {
+            public IntPtr Panel { get; init; }
+            public int[] ChildPath { get; init; } = [];
+
             public int Row => this.Index >= 0 ? this.Index / InventoryColumns : -1;
 
             public int Column => this.Index >= 0 ? this.Index % InventoryColumns : -1;
