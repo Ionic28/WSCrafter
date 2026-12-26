@@ -9,7 +9,6 @@ namespace WSCrafter
     using System.Reflection;
     using System.Runtime.InteropServices;
     using System.Text;
-    using System.Threading;
     using ClickableTransparentOverlay.Win32;
     using GameHelper;
     using GameHelper.Plugin;
@@ -27,18 +26,14 @@ namespace WSCrafter
         private const int InventoryColumns = 12;
         private const int InventoryRows = 5;
         private const int InventorySlots = InventoryColumns * InventoryRows;
-        private const int DefaultScanStartOffset = 0x20;
-        private const int DefaultScanEndOffset = 0x600;
         private const int KnownItemPointerOffset = 0x4E0;
         private const long IdleScanIntervalMs = 250;
-        private const long AutomationScanIntervalMs = 100;
+        private const int ResultPollMs = 32;
+        private const int CursorSettleMs = 20;
         private const long CurrencyScanIntervalMs = 3000;
 
         private object? handleObj;
         private readonly Dictionary<Type, MethodInfo> readStdVectorMethods = new();
-        private readonly Dictionary<IntPtr, int> itemPointerOffsetByElement = new();
-        private readonly Dictionary<CurrencyKind, SlotInfo> cachedCurrencies = new();
-        private readonly List<CurrencyDebugInfo> cachedCurrencyCandidates = new();
 
         private readonly List<CraftingSlot> latestCraftingSlots = new();
         private readonly Dictionary<CurrencyKind, SlotInfo> latestCurrencies = new();
@@ -54,7 +49,14 @@ namespace WSCrafter
         private IntPtr latestInventoryGridRoot = IntPtr.Zero;
         private bool automationActive;
         private AutomationPhase automationPhase = AutomationPhase.Idle;
-        private DateTime nextAutomationActionAt = DateTime.MinValue;
+        private long nextAutomationActionAt;
+        private long runStartedAt;
+        private bool planLocked;
+        private readonly Queue<string> recentEvents = new();
+        private readonly List<string> logBatch = new();
+        private int inventoryScanCount;
+        private int currencyScanCount;
+        private int resultChecks;
         private CurrencyKind? activeCurrencyPhaseKind;
         private bool activeCurrencyHeld;
         private CurrencyKind pendingCurrencyKind;
@@ -65,7 +67,9 @@ namespace WSCrafter
         private int pendingWaystoneRow = -1;
         private Rarity pendingWaystoneRarity;
         private int pendingWaystoneExplicitMods;
-        private DateTime pendingItemUpdateDeadline = DateTime.MinValue;
+        private long currencySelectedAt;
+        private long appliedAt;
+        private long pendingItemUpdateDeadline;
         private int automationActionsSent;
         private string automationStatus = "Idle.";
         private readonly HashSet<int> vaalAttemptedSlotIndexes = new();
@@ -74,8 +78,7 @@ namespace WSCrafter
         private long nextCurrencyScanTick;
         private IntPtr cachedCurrencyLeftPanelAddress = IntPtr.Zero;
         private IntPtr cachedCurrencyRightPanelAddress = IntPtr.Zero;
-        private int cachedLeftPanelItemsScanned;
-        private int cachedRightPanelItemsScanned;
+        private long currencyScanStartedAt;
         private bool forceCurrencyRescan = true;
         private IEnumerator<(SlotInfo? Slot, bool Left)>? currencyScan;
         private readonly List<SlotInfo> scanningLeftSlots = new();
@@ -87,7 +90,7 @@ namespace WSCrafter
         private readonly List<SlotInfo> cachedInventorySlots = new();
         private IntPtr cachedInventoryGridRoot = IntPtr.Zero;
         private long nextInventoryScanTick;
-        private DateTime inventoryScanStartedAt;
+        private long inventoryScanStartedAt;
         private int currencyElementsVisited;
         private int currencyPointersValidated;
         private int currencyRectFailures;
@@ -117,17 +120,7 @@ namespace WSCrafter
         {
             this.handleObj = null;
             this.readStdVectorMethods.Clear();
-            this.itemPointerOffsetByElement.Clear();
-            this.cachedCurrencies.Clear();
-            this.cachedCurrencyCandidates.Clear();
-            this.currencyScan?.Dispose();
-            this.currencyScan = null;
-            this.inventoryScan?.Dispose();
-            this.inventoryScan = null;
-            this.cachedInventorySlots.Clear();
-            this.latestCraftingSlots.Clear();
-            this.latestCurrencies.Clear();
-            this.latestCurrencyCandidates.Clear();
+            this.ResetScanState();
             this.StopAutomation("Disabled.");
         }
 
@@ -186,6 +179,15 @@ namespace WSCrafter
 
             ImGui.TextWrapped($"Automation: {this.automationStatus}");
 
+            if (ImGui.CollapsingHeader("Recent crafting events"))
+            {
+                ImGui.TextUnformatted("Full history in logs/plugins.log under [WSCrafter]");
+                foreach (var line in this.recentEvents)
+                {
+                    ImGui.TextUnformatted(line);
+                }
+            }
+
             ImGui.SeparatorText("Inventory Slots");
             changed |= this.DrawSelectionControls();
             changed |= this.DrawSelectionGrid(interactive: true);
@@ -240,12 +242,23 @@ namespace WSCrafter
                 return;
             }
 
-            if (this.ShouldUpdateVisibleTargets())
+            try
             {
-                this.UpdateVisibleTargets();
+                if (!this.planLocked && this.ShouldUpdateVisibleTargets())
+                {
+                    this.UpdateVisibleTargets();
+                }
+
+                this.UpdateAutomation();
+            }
+            catch (Exception ex) when (this.automationActive)
+            {
+                this.StopAutomation($"Stopped during {this.automationPhase}: {ex.Message}");
+                this.ResetScanState();
+                this.Logger.Error("Crafting failed.", ex);
+                return;
             }
 
-            this.UpdateAutomation();
             this.DrawOverlayHighlights();
             this.DrawAutomationStatusOverlay();
 
@@ -258,33 +271,29 @@ namespace WSCrafter
         private bool ShouldUpdateVisibleTargets()
         {
             var now = Environment.TickCount64;
-            if (now < this.nextVisibleTargetsUpdateTick)
+            if (this.currencyScan == null && this.inventoryScan == null && now < this.nextVisibleTargetsUpdateTick)
             {
                 return false;
             }
 
-            this.nextVisibleTargetsUpdateTick = now + (this.currencyScan != null || this.inventoryScan != null ? 16 : this.automationActive ? AutomationScanIntervalMs : IdleScanIntervalMs);
+            this.nextVisibleTargetsUpdateTick = now + IdleScanIntervalMs;
             return true;
         }
 
         private void UpdateVisibleTargets()
         {
-            this.latestCraftingSlots.Clear();
-            this.latestCurrencies.Clear();
-            this.latestCurrencyCandidates.Clear();
             this.latestStatus = "Open your currency stash tab and inventory.";
             this.latestGameUiAddress = IntPtr.Zero;
             this.latestLeftPanelAddress = IntPtr.Zero;
             this.latestRightPanelAddress = IntPtr.Zero;
             this.latestLeftPanelVisible = false;
             this.latestRightPanelVisible = false;
-            this.latestLeftPanelItemsScanned = 0;
-            this.latestRightPanelItemsScanned = 0;
             this.latestInventoryGridRoot = IntPtr.Zero;
 
             var gameUi = Core.States.InGameStateObject.GameUi;
             if (gameUi == null || gameUi.Address == IntPtr.Zero)
             {
+                this.ResetScanState();
                 return;
             }
 
@@ -304,6 +313,7 @@ namespace WSCrafter
                 if (inventoryRoot != IntPtr.Zero)
                 {
                     this.UpdateInventoryTargets(inventoryRoot);
+                    this.latestCraftingSlots.Clear();
 
                     foreach (var slot in this.cachedInventorySlots)
                     {
@@ -327,6 +337,7 @@ namespace WSCrafter
             this.inventoryScan = null;
             this.cachedInventoryGridRoot = IntPtr.Zero;
             this.cachedInventorySlots.Clear();
+            this.latestCraftingSlots.Clear();
             this.latestStatus = "Inventory grid unavailable. Currency scanning continues independently.";
         }
 
@@ -338,8 +349,6 @@ namespace WSCrafter
             this.inventoryScan = null;
             this.cachedInventoryGridRoot = IntPtr.Zero;
             this.cachedInventorySlots.Clear();
-            this.cachedCurrencies.Clear();
-            this.cachedCurrencyCandidates.Clear();
             this.latestCraftingSlots.Clear();
             this.latestCurrencies.Clear();
             this.latestCurrencyCandidates.Clear();
@@ -347,7 +356,8 @@ namespace WSCrafter
             this.scanningInventorySlots.Clear();
             this.scanningLeftSlots.Clear();
             this.scanningRightSlots.Clear();
-            this.itemPointerOffsetByElement.Clear();
+            this.latestLeftPanelItemsScanned = 0;
+            this.latestRightPanelItemsScanned = 0;
             this.forceCurrencyRescan = true;
         }
 
@@ -367,7 +377,8 @@ namespace WSCrafter
             {
                 this.scanningInventorySlots.Clear();
                 this.inventoryScan = this.ScanDirectChildItemSlots(gridRoot).GetEnumerator();
-                this.inventoryScanStartedAt = DateTime.UtcNow;
+                this.inventoryScanStartedAt = now;
+                this.inventoryScanCount++;
             }
 
             if (this.inventoryScan == null)
@@ -395,10 +406,10 @@ namespace WSCrafter
                 .GroupBy(slot => slot.Index)
                 .Select(group => group.OrderByDescending(slot => slot.Size.X * slot.Size.Y).First())
                 .OrderBy(slot => slot.Column).ThenBy(slot => slot.Row));
-            this.nextInventoryScanTick = Environment.TickCount64 + (this.automationActive ? AutomationScanIntervalMs : IdleScanIntervalMs);
-            if (this.automationPhase == AutomationPhase.WaitForItemUpdate)
+            this.nextInventoryScanTick = this.automationActive ? long.MaxValue : Environment.TickCount64 + IdleScanIntervalMs;
+            if (this.automationActive)
             {
-                this.pendingItemUpdateDeadline += DateTime.UtcNow - this.inventoryScanStartedAt;
+                this.TraceRun($"Inventory snapshot in {Environment.TickCount64 - this.inventoryScanStartedAt} ms, {this.cachedInventorySlots.Count} items.");
             }
         }
 
@@ -409,21 +420,51 @@ namespace WSCrafter
                                 this.cachedCurrencyLeftVisible != this.latestLeftPanelVisible ||
                                 this.cachedCurrencyRightVisible != this.latestRightPanelVisible;
             var now = Environment.TickCount64;
-            if (panelsChanged || this.forceCurrencyRescan || (this.currencyScan == null && now >= this.nextCurrencyScanTick))
+            if (panelsChanged || this.forceCurrencyRescan)
             {
                 this.currencyScan?.Dispose();
-                this.scanningLeftSlots.Clear();
-                this.scanningRightSlots.Clear();
-                this.cachedCurrencies.Clear();
-                this.cachedCurrencyCandidates.Clear();
-                this.currencyElementsVisited = 0;
-                this.currencyPointersValidated = 0;
-                this.currencyRectFailures = 0;
+                this.currencyScan = null;
+                this.latestCurrencies.Clear();
+                this.latestCurrencyCandidates.Clear();
+                this.latestLeftPanelItemsScanned = this.latestRightPanelItemsScanned = 0;
+                this.nextCurrencyScanTick = 0;
                 this.cachedCurrencyLeftPanelAddress = this.latestLeftPanelAddress;
                 this.cachedCurrencyRightPanelAddress = this.latestRightPanelAddress;
                 this.cachedCurrencyLeftVisible = this.latestLeftPanelVisible;
                 this.cachedCurrencyRightVisible = this.latestRightPanelVisible;
                 this.forceCurrencyRescan = false;
+            }
+
+            if (!this.latestLeftPanelVisible && !this.latestRightPanelVisible)
+            {
+                return;
+            }
+
+            if (this.currencyScan == null)
+            {
+                // A stash tab switch can leave the panel address unchanged. Checking at
+                // most three known slots is cheaper than walking both UI trees again.
+                foreach (var (kind, slot) in this.latestCurrencies.ToArray())
+                {
+                    if (!this.IsCurrentSlot(slot))
+                    {
+                        this.latestCurrencies.Remove(kind);
+                        this.nextCurrencyScanTick = 0;
+                    }
+                }
+
+                if (now < this.nextCurrencyScanTick || !this.NeedsCurrencyScan())
+                {
+                    return;
+                }
+
+                this.scanningLeftSlots.Clear();
+                this.scanningRightSlots.Clear();
+                this.currencyScanStartedAt = now;
+                this.currencyScanCount++;
+                this.currencyElementsVisited = 0;
+                this.currencyPointersValidated = 0;
+                this.currencyRectFailures = 0;
                 this.currencyScan = this.ScanCurrencyPanels(gameUi).GetEnumerator();
             }
 
@@ -445,17 +486,30 @@ namespace WSCrafter
                     this.currencyScan.Dispose();
                     this.currencyScan = null;
                     this.nextCurrencyScanTick = Environment.TickCount64 + CurrencyScanIntervalMs;
+                    // Swap only a finished scan into the planner. Partial scans used to
+                    // turn already located currencies into "Missing" for several frames.
+                    this.PublishCurrencyScan();
+                    if (this.automationActive)
+                    {
+                        this.TraceRun($"Currency scan in {Environment.TickCount64 - this.currencyScanStartedAt} ms, {this.currencyElementsVisited} elements, found {string.Join(", ", this.latestCurrencies.Keys)}.");
+                    }
                 }
-                this.PublishCurrencyScan();
             }
+        }
 
-            foreach (var pair in this.cachedCurrencies)
-            {
-                this.latestCurrencies[pair.Key] = pair.Value;
-            }
-            this.latestCurrencyCandidates.AddRange(this.cachedCurrencyCandidates);
-            this.latestLeftPanelItemsScanned = this.cachedLeftPanelItemsScanned;
-            this.latestRightPanelItemsScanned = this.cachedRightPanelItemsScanned;
+        private bool NeedsCurrencyScan()
+        {
+            return (this.Settings.ApplyAlchemyToNormalMaps && !this.latestCurrencies.ContainsKey(CurrencyKind.Alchemy)) ||
+                   (this.Settings.ApplyExaltedToRareMaps && !this.latestCurrencies.ContainsKey(CurrencyKind.Exalted)) ||
+                   (this.Settings.ApplyVaalAsFinalStep && !this.latestCurrencies.ContainsKey(CurrencyKind.Vaal));
+        }
+
+        private bool IsCurrentSlot(SlotInfo slot)
+        {
+            return this.TryReadMemory<IntPtr>(slot.UiElement + KnownItemPointerOffset, out var ptr) &&
+                   ptr == slot.ItemPointer &&
+                   PluginUiElementReflection.TryGetAbsoluteRect(slot.UiElement, out var pos, out var size) &&
+                   Vector2.DistanceSquared(pos + size * 0.5f, slot.Center) <= 4;
         }
 
         private static bool AdvanceScan<T>(IEnumerator<T> scan, int budgetMilliseconds, Action<T> collect)
@@ -496,8 +550,6 @@ namespace WSCrafter
         {
             this.latestCurrencies.Clear();
             this.latestCurrencyCandidates.Clear();
-            this.cachedCurrencies.Clear();
-            this.cachedCurrencyCandidates.Clear();
             var left = this.scanningLeftSlots.GroupBy(x => x.ItemPointer).Select(x => x.OrderByDescending(slot => slot.Size.X * slot.Size.Y).First()).ToList();
             var right = this.scanningRightSlots.GroupBy(x => x.ItemPointer).Select(x => x.OrderByDescending(slot => slot.Size.X * slot.Size.Y).First()).ToList();
             this.latestLeftPanelItemsScanned = left.Count;
@@ -506,16 +558,8 @@ namespace WSCrafter
             {
                 this.TrackCurrency(slot);
             }
-            foreach (var pair in this.latestCurrencies)
-            {
-                this.cachedCurrencies[pair.Key] = pair.Value;
-            }
-
-            this.cachedCurrencyCandidates.AddRange(this.latestCurrencyCandidates);
-            this.cachedLeftPanelItemsScanned = this.latestLeftPanelItemsScanned;
-            this.cachedRightPanelItemsScanned = this.latestRightPanelItemsScanned;
-            this.latestCurrencies.Clear();
-            this.latestCurrencyCandidates.Clear();
+            this.scanningLeftSlots.Clear();
+            this.scanningRightSlots.Clear();
         }
 
         private IntPtr ResolveInventoryGridRoot(IntPtr rightPanel)
@@ -607,6 +651,12 @@ namespace WSCrafter
                 nextStep = this.latestCurrencies.ContainsKey(CurrencyKind.Vaal) ? "Use Vaal Orb" : "Missing Vaal Orb";
             }
 
+            if (state == CraftingState.MissingCurrency && this.currencyScan != null)
+            {
+                state = CraftingState.Scanning;
+                nextStep = "Checking currency";
+            }
+
             return new CraftingSlot(slot, name, rarity, explicitMods, state, nextStep, neededCurrency);
         }
 
@@ -618,21 +668,64 @@ namespace WSCrafter
             this.activeCurrencyPhaseKind = null;
             this.activeCurrencyHeld = false;
             this.vaalAttemptedSlotIndexes.Clear();
-            this.forceCurrencyRescan = true;
-            this.nextAutomationActionAt = DateTime.Now.AddSeconds(this.Settings.AutomationStartDelaySeconds);
+            this.runStartedAt = Environment.TickCount64;
+            this.recentEvents.Clear();
+            this.currencyScanCount = this.currencyScan == null ? 0 : 1;
+            this.inventoryScanCount = 0;
+            this.inventoryScan?.Dispose();
+            this.inventoryScan = null;
+            this.nextInventoryScanTick = this.nextCurrencyScanTick = this.nextVisibleTargetsUpdateTick = 0;
+            this.nextAutomationActionAt = this.runStartedAt + (long)(this.Settings.AutomationStartDelaySeconds * 1000);
+            this.TraceRun($"Start. Delay {this.Settings.AutomationStartDelaySeconds:0.0}s, click {this.Settings.AutomationClickDelayMs} ms, step {this.Settings.AutomationStepDelayMs} ms, timeout {this.Settings.AutomationItemUpdateTimeoutMs} ms.");
+            this.FlushLog();
             this.HideSettingsWindow();
             NativeMouse.FocusWindow(this.TryGetGameWindowHandle());
             this.automationStatus = $"Starting in {this.Settings.AutomationStartDelaySeconds:0.0}s. Focus the game window. Emergency stop: {this.Settings.AutomationAbortKey}.";
         }
 
+        private void TraceRun(string message)
+        {
+            var line = $"+{Environment.TickCount64 - this.runStartedAt} ms  {message}";
+            this.recentEvents.Enqueue(line);
+            if (this.recentEvents.Count > 12)
+            {
+                this.recentEvents.Dequeue();
+            }
+
+            // GameHelper's Logger writes synchronously. Batch events so that
+            // polling and ordinary frames never need a disk write.
+            this.logBatch.Add(line);
+            if (this.logBatch.Count >= 12)
+            {
+                this.FlushLog();
+            }
+        }
+
+        private void FlushLog()
+        {
+            if (this.logBatch.Count > 0)
+            {
+                this.Logger.Info(string.Join(Environment.NewLine + "[WSCrafter] ", this.logBatch));
+                this.logBatch.Clear();
+            }
+        }
+
         private void StopAutomation(string reason)
         {
             NativeMouse.SetShiftState(false);
+            if (this.automationActive)
+            {
+                this.TraceRun($"{reason} Inventory scans {this.inventoryScanCount}, currency scans {this.currencyScanCount}.");
+                this.FlushLog();
+            }
+
             this.automationActive = false;
+            this.planLocked = false;
             this.automationPhase = AutomationPhase.Idle;
             this.activeCurrencyPhaseKind = null;
             this.activeCurrencyHeld = false;
-            this.nextAutomationActionAt = DateTime.MinValue;
+            this.nextAutomationActionAt = 0;
+            this.nextInventoryScanTick = this.nextVisibleTargetsUpdateTick = 0;
             this.automationStatus = reason;
         }
 
@@ -643,13 +736,18 @@ namespace WSCrafter
                 return;
             }
 
-            var now = DateTime.Now;
+            if (this.planLocked && (!Core.Process.Foreground || Core.IsSettingsMenuOpen))
+            {
+                this.StopAutomation("Stopped: game lost focus or settings opened.");
+                return;
+            }
+
+            var now = Environment.TickCount64;
             if (now < this.nextAutomationActionAt)
             {
-                var remaining = Math.Max(0, (this.nextAutomationActionAt - now).TotalSeconds);
-                if (this.automationPhase == AutomationPhase.PrepareStep && this.automationActionsSent == 0)
+                if (!this.planLocked)
                 {
-                    this.automationStatus = $"Starting in {remaining:0.0}s. Focus the game window. Emergency stop: {this.Settings.AutomationAbortKey}.";
+                    this.automationStatus = $"Starting in {(this.nextAutomationActionAt - now) / 1000.0:0.0}s. Emergency stop: {this.Settings.AutomationAbortKey}.";
                 }
 
                 return;
@@ -657,129 +755,181 @@ namespace WSCrafter
 
             if (!this.CanRunAutomation(out var blockedReason))
             {
-                NativeMouse.SetShiftState(false);
-                this.activeCurrencyHeld = false;
-                this.automationStatus = blockedReason;
-                this.nextAutomationActionAt = now.AddMilliseconds(500);
+                this.StopAutomation(blockedReason);
                 return;
             }
 
-            if (this.automationPhase == AutomationPhase.WaitForItemUpdate && this.inventoryScan != null)
+            if (!this.planLocked)
             {
-                this.automationStatus = "Waiting: refreshing inventory.";
-                this.nextAutomationActionAt = now.AddMilliseconds(50);
+                if (this.inventoryScan != null || this.currencyScan != null)
+                {
+                    this.automationStatus = "Finishing initial scan.";
+                    return;
+                }
+
+                this.planLocked = true;
+                this.TraceRun($"Ready. {this.latestCraftingSlots.Count} waystones, currencies {string.Join(", ", this.latestCurrencies.Keys)}.");
+            }
+
+            if (this.automationPhase == AutomationPhase.WaitForItemUpdate)
+            {
+                if (!this.CheckResult(now))
+                {
+                    return;
+                }
+
+                // The configured step delay has already elapsed. Prepare the next
+                // target this frame, including a change of currency if necessary.
+                this.automationPhase = AutomationPhase.PrepareStep;
+            }
+
+            if (this.automationPhase == AutomationPhase.PrepareStep)
+            {
+                if (!this.TryPrepareNextCraftAction(out var prepareReason))
+                {
+                    this.StopAutomation(prepareReason);
+                    return;
+                }
+
+                this.automationPhase = this.activeCurrencyHeld ? AutomationPhase.LeftClickWaystone : AutomationPhase.RightClickCurrency;
+                this.MoveForClick(this.activeCurrencyHeld ? this.pendingWaystoneCenter : this.pendingCurrencyCenter, CursorSettleMs);
                 return;
             }
 
-            switch (this.automationPhase)
+            if (this.automationPhase == AutomationPhase.MoveToWaystone)
             {
-                case AutomationPhase.PrepareStep:
-                    if (!this.TryPrepareNextCraftAction(out var prepareReason))
-                    {
-                        this.StopAutomation(prepareReason);
-                        return;
-                    }
-
-                    if (!this.activeCurrencyHeld)
-                    {
-                        this.automationPhase = AutomationPhase.RightClickCurrency;
-                    }
-                    else
-                    {
-                        NativeMouse.SetShiftState(true);
-                        this.automationPhase = AutomationPhase.LeftClickWaystone;
-                    }
-
-                    this.nextAutomationActionAt = now;
-                    break;
-
-                case AutomationPhase.RightClickCurrency:
-                    NativeMouse.RightClick(this.pendingCurrencyCenter);
-                    this.automationStatus = $"Selected {this.pendingCurrencyKind}. Pressing Shift...";
-                    this.forceCurrencyRescan = true;
-                    NativeMouse.SetShiftState(true);
-                    this.activeCurrencyHeld = true;
-                    this.automationPhase = AutomationPhase.LeftClickWaystone;
-                    this.nextAutomationActionAt = now.AddMilliseconds(this.Settings.AutomationClickDelayMs);
-                    break;
-
-                case AutomationPhase.LeftClickWaystone:
-                    NativeMouse.LeftClick(this.pendingWaystoneCenter);
-                    this.automationActionsSent++;
-                    this.automationStatus = $"Applied {this.pendingCurrencyKind} (Shift held). Waiting for item update...";
-                    this.automationPhase = AutomationPhase.WaitForItemUpdate;
-                    this.pendingItemUpdateDeadline = now.AddMilliseconds(this.Settings.AutomationItemUpdateTimeoutMs);
-                    this.nextAutomationActionAt = now.AddMilliseconds(this.Settings.AutomationStepDelayMs);
-                    break;
-
-                case AutomationPhase.WaitForItemUpdate:
-                    if (this.IsPendingItemUpdateObserved())
-                    {
-                        this.automationStatus = $"{this.pendingCurrencyKind} confirmed on slot {this.pendingWaystoneColumn},{this.pendingWaystoneRow}.";
-                        this.automationPhase = AutomationPhase.PrepareStep;
-                        this.nextAutomationActionAt = now.AddMilliseconds(75);
-                    }
-                    else if (now >= this.pendingItemUpdateDeadline)
-                    {
-                        if (this.pendingCurrencyKind == CurrencyKind.Vaal && this.pendingWaystoneSlotIndex >= 0)
-                        {
-                            this.vaalAttemptedSlotIndexes.Add(this.pendingWaystoneSlotIndex);
-                            this.automationStatus = $"No Vaal result observed on slot {this.pendingWaystoneColumn},{this.pendingWaystoneRow}; skipping further Vaal attempts this run.";
-                        }
-                        else
-                        {
-                            this.automationStatus = $"No {this.pendingCurrencyKind} result observed on slot {this.pendingWaystoneColumn},{this.pendingWaystoneRow}; retrying.";
-                        }
-
-                        this.automationPhase = AutomationPhase.PrepareStep;
-                        this.nextAutomationActionAt = now.AddMilliseconds(150);
-                    }
-                    else
-                    {
-                        this.automationStatus = $"Waiting for {this.pendingCurrencyKind} result on slot {this.pendingWaystoneColumn},{this.pendingWaystoneRow}...";
-                        this.nextAutomationActionAt = now.AddMilliseconds(100);
-                    }
-
-                    break;
+                this.automationPhase = AutomationPhase.LeftClickWaystone;
+                var remaining = (int)Math.Max(0, this.currencySelectedAt + this.Settings.AutomationClickDelayMs - now);
+                this.MoveForClick(this.pendingWaystoneCenter, Math.Max(CursorSettleMs, remaining));
+                return;
             }
+
+            if (!this.CheckCurrency())
+            {
+                this.StopAutomation($"Stopped: {this.pendingCurrencyKind} stack changed or disappeared.");
+                return;
+            }
+
+            if (this.automationPhase == AutomationPhase.RightClickCurrency)
+            {
+                if (!NativeMouse.TryClick(this.pendingCurrencyCenter, right: true))
+                {
+                    this.StopAutomation("Stopped: cursor moved off currency.");
+                    return;
+                }
+
+                NativeMouse.SetShiftState(true);
+                this.activeCurrencyHeld = true;
+                this.TraceRun($"Selected {this.pendingCurrencyKind}.");
+                this.currencySelectedAt = Environment.TickCount64;
+                this.automationPhase = AutomationPhase.MoveToWaystone;
+                this.nextAutomationActionAt = this.currencySelectedAt + CursorSettleMs;
+                return;
+            }
+
+            var target = this.latestCraftingSlots.First(x => x.Slot.Index == this.pendingWaystoneSlotIndex);
+            var current = this.ReadTarget(target.Slot, allowReplacement: false);
+            if (current == null || current.NeededCurrency != this.pendingCurrencyKind ||
+                current.Rarity != this.pendingWaystoneRarity || current.ExplicitMods != this.pendingWaystoneExplicitMods ||
+                !this.Settings.SelectedInventorySlots[this.pendingWaystoneSlotIndex])
+            {
+                this.StopAutomation($"Stopped: waystone changed at {this.pendingWaystoneColumn},{this.pendingWaystoneRow}.");
+                return;
+            }
+
+            if (!NativeMouse.TryClick(this.pendingWaystoneCenter, right: false))
+            {
+                this.StopAutomation("Stopped: cursor moved off waystone.");
+                return;
+            }
+
+            this.automationActionsSent++;
+            this.appliedAt = Environment.TickCount64;
+            this.pendingItemUpdateDeadline = this.appliedAt + this.Settings.AutomationItemUpdateTimeoutMs;
+            this.nextAutomationActionAt = this.appliedAt + this.Settings.AutomationStepDelayMs;
+            this.automationPhase = AutomationPhase.WaitForItemUpdate;
+            this.resultChecks = 0;
+            this.automationStatus = $"Waiting for {this.pendingCurrencyKind} on {this.pendingWaystoneColumn},{this.pendingWaystoneRow}.";
+            this.TraceRun($"Click {this.pendingCurrencyKind} at {this.pendingWaystoneColumn},{this.pendingWaystoneRow} ({current.Rarity}, {current.ExplicitMods} mods).");
+        }
+
+        private void MoveForClick(Vector2 center, int delayMs)
+        {
+            if (!NativeMouse.Move(center))
+            {
+                this.StopAutomation("Stopped: failed to position cursor.");
+                return;
+            }
+
+            this.nextAutomationActionAt = Environment.TickCount64 + delayMs;
+        }
+
+        private bool CheckResult(long now)
+        {
+            var index = this.latestCraftingSlots.FindIndex(x => x.Slot.Index == this.pendingWaystoneSlotIndex);
+            var current = this.ReadTarget(this.latestCraftingSlots[index].Slot, allowReplacement: true);
+            this.resultChecks++;
+            if (current != null && this.IsPendingItemUpdateObserved(current))
+            {
+                this.latestCraftingSlots[index] = current;
+                this.TraceRun($"Confirmed {this.pendingCurrencyKind} after {now - this.appliedAt} ms ({this.resultChecks} checks, {current.Rarity}, {current.ExplicitMods} mods).");
+                return true;
+            }
+
+            if (now >= this.pendingItemUpdateDeadline)
+            {
+                var reason = $"No {this.pendingCurrencyKind} confirmation at {this.pendingWaystoneColumn},{this.pendingWaystoneRow} after {now - this.appliedAt} ms ({this.resultChecks} checks).";
+                if (this.pendingCurrencyKind == CurrencyKind.Vaal)
+                {
+                    this.vaalAttemptedSlotIndexes.Add(this.pendingWaystoneSlotIndex);
+                    this.latestCraftingSlots.RemoveAt(index);
+                    this.TraceRun(reason + " Skipping slot.");
+                    return true;
+                }
+
+                this.StopAutomation("Stopped: " + reason);
+                return false;
+            }
+
+            this.nextAutomationActionAt = Math.Min(now + ResultPollMs, this.pendingItemUpdateDeadline);
+            return false;
         }
 
         private bool CanRunAutomation(out string reason)
         {
             if (Core.States.GameCurrentState != GameStateTypes.InGameState)
             {
-                reason = "Waiting: game is not in-game.";
+                reason = "Stopped: game is not in-game.";
                 return false;
             }
 
             if (!Core.Process.Foreground)
             {
-                reason = "Waiting: focus the Path of Exile window.";
+                reason = "Stopped: focus the Path of Exile window.";
                 return false;
             }
 
             var gameUi = Core.States.InGameStateObject.GameUi;
             if (gameUi == null || gameUi.Address == IntPtr.Zero)
             {
-                reason = "Waiting: game UI is not ready.";
+                reason = "Stopped: game UI is not ready.";
                 return false;
             }
 
             if (gameUi.ChatParent.IsChatActive)
             {
-                reason = "Waiting: chat is active.";
+                reason = "Stopped: chat is active.";
                 return false;
             }
 
-            if (this.latestInventoryGridRoot == IntPtr.Zero)
+            if (Core.IsSettingsMenuOpen || this.latestInventoryGridRoot == IntPtr.Zero ||
+                gameUi.Address != this.latestGameUiAddress || gameUi.RightPanel.Address != this.latestRightPanelAddress ||
+                !this.IsElementVisible(this.latestRightPanelAddress) ||
+                this.ResolveInventoryGridRoot(this.latestRightPanelAddress) != this.latestInventoryGridRoot ||
+                (this.latestLeftPanelVisible && (gameUi.LeftPanel.Address != this.latestLeftPanelAddress ||
+                                                !this.IsElementVisible(this.latestLeftPanelAddress))))
             {
-                reason = "Waiting: inventory grid is not visible.";
-                return false;
-            }
-
-            if ((this.currencyScan != null || this.inventoryScan != null) && this.automationPhase == AutomationPhase.PrepareStep)
-            {
-                reason = "Waiting: scanning inventory and currency.";
+                reason = "Stopped: settings open or inventory/stash changed.";
                 return false;
             }
 
@@ -889,19 +1039,8 @@ namespace WSCrafter
             return true;
         }
 
-        private bool IsPendingItemUpdateObserved()
+        private bool IsPendingItemUpdateObserved(CraftingSlot current)
         {
-            if (this.pendingWaystoneSlotIndex < 0)
-            {
-                return true;
-            }
-
-            var current = this.latestCraftingSlots.FirstOrDefault(slot => slot.Slot.Index == this.pendingWaystoneSlotIndex);
-            if (current == null)
-            {
-                return false;
-            }
-
             return this.pendingCurrencyKind switch
             {
                 CurrencyKind.Alchemy => current.Rarity == Rarity.Rare,
@@ -924,6 +1063,7 @@ namespace WSCrafter
             ImGui.Text($"RightPanel: 0x{this.latestRightPanelAddress.ToInt64():X} | Visible: {this.latestRightPanelVisible} | Items scanned: {this.latestRightPanelItemsScanned}");
             ImGui.Text($"InventoryGridRoot: 0x{this.latestInventoryGridRoot.ToInt64():X}");
             ImGui.Text($"Planner status: {this.latestStatus}");
+            ImGui.Text($"Scan mode: {(this.planLocked ? "target only" : "discovery")} | Phase: {this.automationPhase}");
             ImGui.Text($"Currency scan: {(this.currencyScan != null ? "in progress" : "complete")} | UI elements visited: {this.currencyElementsVisited}");
             ImGui.Text($"Valid item pointers: {this.currencyPointersValidated} | Rectangle failures: {this.currencyRectFailures}");
 
@@ -1437,7 +1577,14 @@ namespace WSCrafter
                     _ => this.Settings.PendingCraftColor,
                 };
 
-                this.DrawSlotBox(fg, slot.Slot.Pos, slot.Slot.Size, color, slot.NextStep);
+                var label = slot.State == CraftingState.Scanning ? "..." : slot.NeededCurrency switch
+                {
+                    CurrencyKind.Alchemy => "Alch",
+                    CurrencyKind.Exalted => $"Ex {slot.ExplicitMods}",
+                    CurrencyKind.Vaal => "Vaal",
+                    _ => "Done",
+                };
+                this.DrawSlotBox(fg, slot.Slot.Pos, slot.Slot.Size, color, label);
             }
         }
 
@@ -1504,22 +1651,11 @@ namespace WSCrafter
                     continue;
                 }
 
-                var itemAddr = IntPtr.Zero;
-                foreach (var candidate in this.ProbeItemAddress(slotAddr))
-                {
-                    if (candidate != IntPtr.Zero)
-                    {
-                        itemAddr = candidate;
-                        break;
-                    }
-
-                    yield return null;
-                }
-                if (itemAddr == IntPtr.Zero)
+                if (!this.TryReadMemory<IntPtr>(slotAddr + KnownItemPointerOffset, out var itemAddr) ||
+                    !IsReasonablePointer(itemAddr) || !this.IsValidItemEntity(itemAddr))
                 {
                     continue;
                 }
-
                 var item = ReadFreshItem(itemAddr);
                 if (item == null)
                 {
@@ -1597,7 +1733,6 @@ namespace WSCrafter
                 }
 
                 // Verified against live currency and inventory slots: item entity at +0x4E0.
-                // Do not run the inventory's broad offset fallback on those nodes.
                 if (!this.TryReadMemory<IntPtr>(el + KnownItemPointerOffset, out var itemAddr) ||
                     !IsReasonablePointer(itemAddr) || !this.IsValidItemEntity(itemAddr))
                 {
@@ -1621,45 +1756,64 @@ namespace WSCrafter
             }
         }
 
-        private IEnumerable<IntPtr> ProbeItemAddress(IntPtr elementAddr)
+        // Crafting can replace an item entity or its UI element. Check the original
+        // child first, then find its replacement by position in the same grid.
+        private CraftingSlot? ReadTarget(SlotInfo previous, bool allowReplacement)
         {
-            if (elementAddr == IntPtr.Zero)
+            var root = this.ReadMemory<UiElementBaseOffset>(this.latestInventoryGridRoot);
+            var children = this.ReadStdVector<IntPtr>(root.ChildrensPtr);
+            var element = previous.UiElement;
+            if (!children.Contains(element) || !AtTarget(element))
             {
-                yield break;
-            }
-
-            if (this.TryReadMemory<IntPtr>(elementAddr + KnownItemPointerOffset, out var knownOffsetCandidate) &&
-                this.IsValidItemEntity(knownOffsetCandidate))
-            {
-                this.itemPointerOffsetByElement[elementAddr] = KnownItemPointerOffset;
-                yield return knownOffsetCandidate;
-                yield break;
-            }
-            yield return IntPtr.Zero;
-
-            if (this.itemPointerOffsetByElement.TryGetValue(elementAddr, out var cachedOffset))
-            {
-                if (this.TryReadMemory<IntPtr>(elementAddr + cachedOffset, out var cachedCandidate) &&
-                    this.IsValidItemEntity(cachedCandidate))
+                if (!allowReplacement || children.Length > 128)
                 {
-                    yield return cachedCandidate;
-                    yield break;
+                    return null;
                 }
 
-                this.itemPointerOffsetByElement.Remove(elementAddr);
-                yield return IntPtr.Zero;
+                element = Array.Find(children, AtTarget);
             }
 
-            for (var offset = DefaultScanStartOffset; offset + 8 <= DefaultScanEndOffset; offset += 8)
+            if (element == IntPtr.Zero ||
+                !this.TryReadMemory<IntPtr>(element + KnownItemPointerOffset, out var ptr) ||
+                (!allowReplacement && ptr != previous.ItemPointer) ||
+                !IsReasonablePointer(ptr) || !this.IsValidItemEntity(ptr))
             {
-                if (this.TryReadMemory<IntPtr>(elementAddr + offset, out var candidate) && this.IsValidItemEntity(candidate))
-                {
-                    this.itemPointerOffsetByElement[elementAddr] = offset;
-                    yield return candidate;
-                    yield break;
-                }
-                yield return IntPtr.Zero;
+                return null;
             }
+
+            var item = ReadFreshItem(ptr);
+            if (item == null || !IsWaystoneLike(item) || !item.TryGetComponent<Mods>(out _))
+            {
+                return null;
+            }
+
+            return this.BuildCraftingSlot(previous with { UiElement = element, ItemPointer = ptr, Item = item });
+
+            bool AtTarget(IntPtr address) =>
+                PluginUiElementReflection.TryGetAbsoluteRect(address, out var pos, out var size) &&
+                Vector2.DistanceSquared(pos + size * 0.5f, previous.Center) <= 4 &&
+                Vector2.DistanceSquared(size, previous.Size) <= 4;
+        }
+
+        private bool CheckCurrency()
+        {
+            if (!this.latestCurrencies.TryGetValue(this.pendingCurrencyKind, out var slot) ||
+                !PluginUiElementReflection.TryGetAbsoluteRect(slot.UiElement, out var pos, out var size) ||
+                Vector2.DistanceSquared(pos + size * 0.5f, this.pendingCurrencyCenter) > 4 ||
+                !this.TryReadMemory<IntPtr>(slot.UiElement + KnownItemPointerOffset, out var ptr) ||
+                !IsReasonablePointer(ptr) || !this.IsValidItemEntity(ptr))
+            {
+                return false;
+            }
+
+            var item = ReadFreshItem(ptr);
+            if (item == null || !TryGetCurrencyKind(item, out var kind) || kind != this.pendingCurrencyKind)
+            {
+                return false;
+            }
+
+            this.latestCurrencies[kind] = slot with { ItemPointer = ptr, Item = item };
+            return true;
         }
 
         private bool IsValidItemEntity(IntPtr address)
@@ -1964,6 +2118,18 @@ namespace WSCrafter
             var path = item.Path ?? string.Empty;
             TryGetItemName(item, out var name);
             var internalName = item.TryGetComponent<Base>(out var itemBase) ? itemBase.InternalName : string.Empty;
+            // Greater and Perfect Exalted Orbs have the same prefix plus a tier
+            // suffix. Never substitute them for a depleted ordinary stack.
+            if (path.StartsWith("Metadata/Items/Currency/", StringComparison.OrdinalIgnoreCase))
+            {
+                var id = path[(path.LastIndexOf('/') + 1)..];
+                if (id.StartsWith("CurrencyAddModToRare", StringComparison.OrdinalIgnoreCase) &&
+                    !id.Equals("CurrencyAddModToRare", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
             var combined = $"{name} {path} {internalName}";
 
             if (combined.Contains("Orb of Alchemy", StringComparison.OrdinalIgnoreCase) ||
@@ -2060,6 +2226,7 @@ namespace WSCrafter
             NeedsExalted,
             NeedsVaal,
             MissingCurrency,
+            Scanning,
         }
 
         private enum AutomationPhase
@@ -2067,6 +2234,7 @@ namespace WSCrafter
             Idle,
             PrepareStep,
             RightClickCurrency,
+            MoveToWaystone,
             LeftClickWaystone,
             WaitForItemUpdate,
         }
@@ -2095,14 +2263,21 @@ namespace WSCrafter
 
             private static bool isShiftHeld;
 
-            public static void LeftClick(Vector2 position)
-            {
-                Click(position, MouseeventfLeftdown, MouseeventfLeftup);
-            }
+            public static bool Move(Vector2 position) =>
+                SetCursorPos((int)MathF.Round(position.X), (int)MathF.Round(position.Y));
 
-            public static void RightClick(Vector2 position)
+            public static bool TryClick(Vector2 position, bool right)
             {
-                Click(position, MouseeventfRightdown, MouseeventfRightup);
+                if (!GetCursorPos(out var cursor) || Vector2.DistanceSquared(new Vector2(cursor.X, cursor.Y), position) > 4)
+                {
+                    return false;
+                }
+
+                // Cursor settling is scheduled across frames. Send down/up together
+                // so a disable, focus change or exception cannot strand a held button.
+                mouse_event(right ? MouseeventfRightdown : MouseeventfLeftdown, 0, 0, 0, 0);
+                mouse_event(right ? MouseeventfRightup : MouseeventfLeftup, 0, 0, 0, 0);
+                return true;
             }
 
             public static void SetShiftState(bool down)
@@ -2111,13 +2286,11 @@ namespace WSCrafter
                 {
                     keybd_event(VkShift, 0, 0, UIntPtr.Zero);
                     isShiftHeld = true;
-                    Thread.Sleep(20);
                 }
                 else if (!down && isShiftHeld)
                 {
                     keybd_event(VkShift, 0, KeyeventfKeyup, UIntPtr.Zero);
                     isShiftHeld = false;
-                    Thread.Sleep(20);
                 }
             }
 
@@ -2134,14 +2307,8 @@ namespace WSCrafter
                 }
             }
 
-            private static void Click(Vector2 position, int downFlag, int upFlag)
-            {
-                SetCursorPos((int)MathF.Round(position.X), (int)MathF.Round(position.Y));
-                Thread.Sleep(20);
-                mouse_event(downFlag, 0, 0, 0, 0);
-                Thread.Sleep(35);
-                mouse_event(upFlag, 0, 0, 0, 0);
-            }
+            [DllImport("user32.dll")]
+            private static extern bool GetCursorPos(out System.Drawing.Point point);
 
             [DllImport("user32.dll")]
             private static extern bool SetCursorPos(int x, int y);
