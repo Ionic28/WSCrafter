@@ -3,6 +3,7 @@ namespace WSCrafter
     using System;
     using System.Collections.Generic;
     using System.Diagnostics;
+    using System.Drawing;
     using System.IO;
     using System.Linq;
     using System.Numerics;
@@ -52,6 +53,9 @@ namespace WSCrafter
         private long nextAutomationActionAt;
         private long runStartedAt;
         private bool planLocked;
+        private IntPtr gameWindow;
+        private Size scannedClientSize;
+        private Rectangle craftingClient;
         private readonly Queue<string> recentEvents = new();
         private readonly List<string> logBatch = new();
         private int inventoryScanCount;
@@ -286,6 +290,15 @@ namespace WSCrafter
 
         private void UpdateVisibleTargets()
         {
+            // Slot rectangles use GameHelper's client size. A resize invalidates
+            // both the completed snapshots and any partially scanned rectangles.
+            var size = Core.Process.WindowArea.Size;
+            if (this.scannedClientSize != size)
+            {
+                this.ResetScanState();
+                this.scannedClientSize = size;
+            }
+
             this.latestStatus = "Open your currency stash tab and inventory.";
             this.latestGameUiAddress = IntPtr.Zero;
             this.latestLeftPanelAddress = IntPtr.Zero;
@@ -683,7 +696,8 @@ namespace WSCrafter
             this.TraceRun($"Start. Delay {this.Settings.AutomationStartDelaySeconds:0.0}s, click {this.Settings.AutomationClickDelayMs} ms, step {this.Settings.AutomationStepDelayMs} ms, timeout {this.Settings.AutomationItemUpdateTimeoutMs} ms.");
             this.FlushLog();
             this.HideSettingsWindow();
-            NativeMouse.FocusWindow(this.TryGetGameWindowHandle());
+            this.gameWindow = this.TryGetGameWindowHandle();
+            NativeMouse.FocusWindow(this.gameWindow);
             this.automationStatus = $"Starting in {this.Settings.AutomationStartDelaySeconds:0.0}s. Focus the game window. Emergency stop: {this.Settings.AutomationAbortKey}.";
         }
 
@@ -772,7 +786,7 @@ namespace WSCrafter
                 }
 
                 this.planLocked = true;
-                this.TraceRun($"Ready. {this.latestCraftingSlots.Count} waystones, currencies {string.Join(", ", this.latestCurrencies.Keys)}.");
+                this.TraceRun($"Ready. {this.latestCraftingSlots.Count} waystones, currencies {string.Join(", ", this.latestCurrencies.Keys)}. Client origin ({this.craftingClient.X},{this.craftingClient.Y}), size {this.craftingClient.Width}x{this.craftingClient.Height}.");
             }
 
             if (this.automationPhase == AutomationPhase.WaitForItemUpdate)
@@ -816,7 +830,7 @@ namespace WSCrafter
 
             if (this.automationPhase == AutomationPhase.RightClickCurrency)
             {
-                if (!NativeMouse.TryClick(this.pendingCurrencyCenter, right: true))
+                if (!NativeMouse.TryClick(this.gameWindow, this.craftingClient, this.pendingCurrencyCenter, right: true))
                 {
                     this.StopAutomation("Stopped: cursor moved off currency.");
                     return;
@@ -841,7 +855,7 @@ namespace WSCrafter
                 return;
             }
 
-            if (!NativeMouse.TryClick(this.pendingWaystoneCenter, right: false))
+            if (!NativeMouse.TryClick(this.gameWindow, this.craftingClient, this.pendingWaystoneCenter, right: false))
             {
                 this.StopAutomation("Stopped: cursor moved off waystone.");
                 return;
@@ -859,7 +873,7 @@ namespace WSCrafter
 
         private void MoveForClick(Vector2 center, int delayMs)
         {
-            if (!NativeMouse.Move(center))
+            if (!NativeMouse.Move(this.gameWindow, this.craftingClient, center))
             {
                 this.StopAutomation("Stopped: failed to position cursor.");
                 return;
@@ -913,6 +927,15 @@ namespace WSCrafter
                 return false;
             }
 
+            if (!NativeMouse.TryGetClientArea(this.gameWindow, out var client) ||
+                client.Size != this.scannedClientSize || client.Size != Core.Process.WindowArea.Size ||
+                (this.planLocked && client != this.craftingClient))
+            {
+                reason = "Stopped: game window moved, resized or unavailable. Restart after the overlay aligns.";
+                return false;
+            }
+
+            this.craftingClient = client;
             var gameUi = Core.States.InGameStateObject.GameUi;
             if (gameUi == null || gameUi.Address == IntPtr.Zero)
             {
@@ -1061,6 +1084,7 @@ namespace WSCrafter
             ImGui.Begin("WSCrafter Debugger");
 
             ImGui.Text($"Game State: {Core.States.GameCurrentState}");
+            ImGui.Text($"Game client on desktop: {Core.Process.WindowArea}");
             ImGui.Text($"Handle ready: {this.handleObj != null}");
             ImGui.Text($"GameUi: 0x{this.latestGameUiAddress.ToInt64():X}");
             ImGui.Text($"LeftPanel: 0x{this.latestLeftPanelAddress.ToInt64():X} | Visible: {this.latestLeftPanelVisible} | Items scanned: {this.latestLeftPanelItemsScanned}");
@@ -2290,12 +2314,44 @@ namespace WSCrafter
 
             private static bool isShiftHeld;
 
-            public static bool Move(Vector2 position) =>
-                SetCursorPos((int)MathF.Round(position.X), (int)MathF.Round(position.Y));
-
-            public static bool TryClick(Vector2 position, bool right)
+            public static bool TryGetClientArea(IntPtr window, out Rectangle area)
             {
-                if (!GetCursorPos(out var cursor) || Vector2.DistanceSquared(new Vector2(cursor.X, cursor.Y), position) > 4)
+                area = Rectangle.Empty;
+                var origin = Point.Empty;
+                if (window == IntPtr.Zero || window != GetForegroundWindow() || IsIconic(window) ||
+                    !GetClientRect(window, out var rect) || !ClientToScreen(window, ref origin))
+                {
+                    return false;
+                }
+
+                area = new Rectangle(origin.X, origin.Y, rect.Right, rect.Bottom);
+                return area.Width > 0 && area.Height > 0;
+            }
+
+            // GameHelper already applies UI scaling and horizontal culling. Only
+            // mouse input needs the signed desktop origin, including window chrome.
+            private static bool TryScreenPoint(IntPtr window, Rectangle expected, Vector2 center, out Point point)
+            {
+                point = default;
+                if (!TryGetClientArea(window, out var client) || client != expected ||
+                    !float.IsFinite(center.X) || !float.IsFinite(center.Y) ||
+                    center.X < 0 || center.Y < 0 || center.X >= client.Width || center.Y >= client.Height)
+                {
+                    return false;
+                }
+
+                point = new Point(client.X + (int)MathF.Round(center.X), client.Y + (int)MathF.Round(center.Y));
+                return client.Contains(point);
+            }
+
+            public static bool Move(IntPtr window, Rectangle client, Vector2 center) =>
+                TryScreenPoint(window, client, center, out var point) && SetCursorPos(point.X, point.Y);
+
+            public static bool TryClick(IntPtr window, Rectangle client, Vector2 center, bool right)
+            {
+                if (!TryScreenPoint(window, client, center, out var point) ||
+                    !GetCursorPos(out var cursor) || !client.Contains(cursor) ||
+                    Vector2.DistanceSquared(new Vector2(cursor.X, cursor.Y), new Vector2(point.X, point.Y)) > 4)
                 {
                     return false;
                 }
@@ -2334,8 +2390,26 @@ namespace WSCrafter
                 }
             }
 
+            [StructLayout(LayoutKind.Sequential)]
+            private struct ClientRect
+            {
+                public int Left, Top, Right, Bottom;
+            }
+
             [DllImport("user32.dll")]
-            private static extern bool GetCursorPos(out System.Drawing.Point point);
+            private static extern IntPtr GetForegroundWindow();
+
+            [DllImport("user32.dll")]
+            private static extern bool IsIconic(IntPtr window);
+
+            [DllImport("user32.dll")]
+            private static extern bool GetClientRect(IntPtr window, out ClientRect rect);
+
+            [DllImport("user32.dll")]
+            private static extern bool ClientToScreen(IntPtr window, ref Point point);
+
+            [DllImport("user32.dll")]
+            private static extern bool GetCursorPos(out Point point);
 
             [DllImport("user32.dll")]
             private static extern bool SetCursorPos(int x, int y);
